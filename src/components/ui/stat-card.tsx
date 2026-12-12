@@ -4,6 +4,14 @@ import { ArrowUpRight } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 
+const iconTones = {
+  default: "bg-secondary text-foreground",
+  primary: "bg-primary/10 text-primary",
+  success: "bg-green-100 text-green-700 dark:bg-green-950/60 dark:text-green-400",
+  warning: "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400",
+  danger: "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-400",
+} as const;
+
 export function StatCard({
   label,
   value,
@@ -21,44 +29,48 @@ export function StatCard({
   href?: string;
   hrefLabel?: string;
 }) {
-  const iconTone = {
-    default: "bg-secondary text-foreground",
-    primary: "bg-primary/10 text-primary",
-    success: "bg-green-100 text-green-700 dark:bg-green-950/60 dark:text-green-400",
-    warning: "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400",
-    danger: "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-400",
-  }[tone];
-
-  return (
-    <Card className="transition-shadow hover:shadow-sm">
-      <CardContent className="p-5 space-y-3">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1">
-            <p className="text-xs font-medium text-muted-foreground truncate">
-              {label}
-            </p>
-            <div className="text-2xl font-bold tracking-tight tabular-nums text-foreground">
-              {value}
-            </div>
-          </div>
-          <div className={cn("rounded-xl p-2.5 shrink-0", iconTone)}>
-            <Icon className="h-5 w-5" aria-hidden="true" />
+  const content = (
+    <CardContent className="flex h-full flex-col gap-3 p-5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <p className="truncate text-xs font-medium text-muted-foreground">
+            {label}
+          </p>
+          <div className="text-2xl font-bold tracking-tight text-foreground tabular-nums">
+            {value}
           </div>
         </div>
-        {(subtext || href) && (
-          <div className="pt-1 border-t flex flex-wrap items-center justify-between gap-2 text-xs">
-            {subtext && <span className="text-muted-foreground">{subtext}</span>}
-            {href && (
-              <Link
-                href={href}
-                className="inline-flex items-center gap-0.5 font-medium text-primary hover:underline ml-auto"
-              >
-                {hrefLabel ?? "View"} <ArrowUpRight className="h-3 w-3" />
-              </Link>
-            )}
-          </div>
-        )}
-      </CardContent>
-    </Card>
+        <div className={cn("shrink-0 rounded-xl p-2.5", iconTones[tone])}>
+          <Icon className="h-5 w-5" aria-hidden="true" />
+        </div>
+      </div>
+      {(subtext || href) && (
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t pt-2.5 text-xs">
+          {subtext && <span className="text-muted-foreground">{subtext}</span>}
+          {href && (
+            <span className="ml-auto inline-flex items-center gap-0.5 font-medium text-primary">
+              {hrefLabel ?? "View"}
+              <ArrowUpRight className="h-3 w-3 transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
+            </span>
+          )}
+        </div>
+      )}
+    </CardContent>
   );
+
+  if (href) {
+    return (
+      <Link
+        href={href}
+        className="group block h-full rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        aria-label={`${label} — ${hrefLabel ?? "open"}`}
+      >
+        <Card className="h-full transition-all duration-200 group-hover:-translate-y-0.5 group-hover:border-primary/30 group-hover:shadow-md">
+          {content}
+        </Card>
+      </Link>
+    );
+  }
+
+  return <Card className="h-full">{content}</Card>;
 }

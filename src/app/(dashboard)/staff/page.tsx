@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PageHeader } from "@/components/ui/page-header";
 import { ReasonDialog } from "@/components/ui/reason-dialog";
 import { Select } from "@/components/ui/select";
 import {
@@ -149,12 +150,11 @@ export default function StaffAndAuditPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">Staff Access & Activity</h1>
-        <p className="text-sm text-muted-foreground">
-          Give each staff member their own login with only the access they need. Removing access signs them out immediately and is recorded in the activity history.
-        </p>
-      </div>
+      <PageHeader
+        eyebrow="Team"
+        title="Staff Access & Activity"
+        description="Give each staff member their own login with only the access they need. Removing access signs them out immediately and is recorded in the activity history."
+      />
 
       {error && <Alert variant="destructive">{error}</Alert>}
       {message && <Alert variant="success">{message}</Alert>}

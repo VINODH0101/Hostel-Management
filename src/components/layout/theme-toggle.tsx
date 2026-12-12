@@ -6,7 +6,12 @@ import { Button } from "@/components/ui/button";
 
 function subscribeTheme(callback: () => void) {
   window.addEventListener("hostelops-theme-change", callback);
-  return () => window.removeEventListener("hostelops-theme-change", callback);
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  mq.addEventListener("change", callback);
+  return () => {
+    window.removeEventListener("hostelops-theme-change", callback);
+    mq.removeEventListener("change", callback);
+  };
 }
 
 function getThemeSnapshot(): boolean {
@@ -26,12 +31,14 @@ export function ThemeToggle() {
 
   React.useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
+    document.documentElement.style.colorScheme = dark ? "dark" : "light";
   }, [dark]);
 
   function toggle() {
     const next = !dark;
     localStorage.setItem("hostelops_theme", next ? "dark" : "light");
     document.documentElement.classList.toggle("dark", next);
+    document.documentElement.style.colorScheme = next ? "dark" : "light";
     window.dispatchEvent(new Event("hostelops-theme-change"));
   }
 

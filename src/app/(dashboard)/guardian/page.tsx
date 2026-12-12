@@ -13,6 +13,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { formatDateTimeIN } from "@/lib/date";
+import { PageHeader } from "@/components/ui/page-header";
 import { formatStatusLabel } from "@/lib/utils";
 
 export default function GuardianPortalPage() {
@@ -75,12 +76,11 @@ export default function GuardianPortalPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">Parent & Guardian Portal</h1>
-        <p className="text-sm text-muted-foreground">
-          Only verified guardians can view resident details. Adult residents must give consent, and links can be removed at any time.
-        </p>
-      </div>
+      <PageHeader
+        eyebrow="Family"
+        title="Parent & Guardian Portal"
+        description="Only verified guardians can view resident details. Adult residents must give consent, and links can be removed at any time."
+      />
 
       {error && <Alert variant="destructive">{error}</Alert>}
       {message && <Alert variant="success">{message}</Alert>}

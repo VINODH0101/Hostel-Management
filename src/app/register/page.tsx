@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, Building2, CheckCircle2, ShieldCheck } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
+import { AuthLoader } from "@/components/ui/auth-loader";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,6 +17,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PasswordInput } from "@/components/ui/password-input";
 import { Select } from "@/components/ui/select";
 
 export default function RegisterPage() {
@@ -50,19 +52,27 @@ export default function RegisterPage() {
       const data = await res.json();
       if (!res.ok) {
         setError(data.error?.message ?? "Registration failed");
+        setLoading(false);
         return;
       }
+      // Keep the loader visible while the dashboard route resolves; it unmounts
+      // with this page once navigation completes.
       router.push("/overview");
       router.refresh();
     } catch {
       setError("Failed to connect to server. Your inputs are preserved.");
-    } finally {
       setLoading(false);
     }
   }
 
   return (
     <div className="relative min-h-screen flex flex-col justify-center p-4 sm:p-6 bg-background overflow-hidden">
+      <AuthLoader
+        open={loading}
+        title="Creating your organization"
+        subtitle="Setting up your property, default blocks, and role templates…"
+        badge={form.orgName || null}
+      />
       <div
         aria-hidden="true"
         className="pointer-events-none absolute -top-32 right-1/4 h-96 w-96 rounded-full bg-blue-500/8 blur-3xl"
@@ -134,6 +144,7 @@ export default function RegisterPage() {
                       <Input
                         id="orgName"
                         required
+                        autoComplete="organization"
                         value={form.orgName}
                         onChange={(e) => setForm({ ...form, orgName: e.target.value })}
                         placeholder="e.g. Emerald Stays Pvt Ltd"
@@ -144,6 +155,7 @@ export default function RegisterPage() {
                       <Input
                         id="ownerName"
                         required
+                        autoComplete="name"
                         value={form.ownerName}
                         onChange={(e) => setForm({ ...form, ownerName: e.target.value })}
                         placeholder="e.g. Rajesh Nair"
@@ -155,6 +167,7 @@ export default function RegisterPage() {
                         id="contactEmail"
                         type="email"
                         required
+                        autoComplete="email"
                         value={form.contactEmail}
                         onChange={(e) => setForm({ ...form, contactEmail: e.target.value })}
                       />
@@ -164,6 +177,7 @@ export default function RegisterPage() {
                       <Input
                         id="contactPhone"
                         required
+                        autoComplete="tel"
                         value={form.contactPhone}
                         onChange={(e) => setForm({ ...form, contactPhone: e.target.value })}
                         placeholder="9876543210"
@@ -171,11 +185,11 @@ export default function RegisterPage() {
                     </div>
                     <div className="space-y-1.5">
                       <Label htmlFor="password">Password (8+ chars)</Label>
-                      <Input
+                      <PasswordInput
                         id="password"
-                        type="password"
                         minLength={8}
                         required
+                        autoComplete="new-password"
                         value={form.password}
                         onChange={(e) => setForm({ ...form, password: e.target.value })}
                       />
@@ -240,6 +254,7 @@ export default function RegisterPage() {
                       <Input
                         id="city"
                         required
+                        autoComplete="address-level2"
                         value={form.city}
                         onChange={(e) => setForm({ ...form, city: e.target.value })}
                       />
@@ -249,6 +264,7 @@ export default function RegisterPage() {
                       <Input
                         id="state"
                         required
+                        autoComplete="address-level1"
                         value={form.state}
                         onChange={(e) => setForm({ ...form, state: e.target.value })}
                       />
@@ -258,6 +274,7 @@ export default function RegisterPage() {
                       <Input
                         id="addressLine"
                         required
+                        autoComplete="street-address"
                         value={form.addressLine}
                         onChange={(e) => setForm({ ...form, addressLine: e.target.value })}
                       />

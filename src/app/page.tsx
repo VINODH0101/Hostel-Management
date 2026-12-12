@@ -31,6 +31,17 @@ export default function HomePage() {
               </span>
             </div>
           </Link>
+          <nav
+            aria-label="Landing sections"
+            className="hidden items-center gap-6 text-sm text-muted-foreground md:flex"
+          >
+            <a href="#capabilities" className="transition-colors hover:text-foreground">
+              Capabilities
+            </a>
+            <a href="#pricing" className="transition-colors hover:text-foreground">
+              Plans
+            </a>
+          </nav>
           <div className="flex items-center gap-2">
             <Button variant="ghost" asChild>
               <Link href="/login">Sign In</Link>
@@ -120,7 +131,7 @@ export default function HomePage() {
         </section>
 
         {/* Core Pillars */}
-        <section className="max-w-7xl mx-auto px-4 sm:px-6 py-14 space-y-6">
+        <section id="capabilities" className="max-w-7xl mx-auto px-4 sm:px-6 py-14 space-y-6 scroll-mt-20">
           <div className="max-w-2xl space-y-1">
             <h2 className="text-2xl font-bold tracking-tight">Built for Real Operational Edge Cases</h2>
             <p className="text-sm text-muted-foreground">
@@ -179,7 +190,7 @@ export default function HomePage() {
         </section>
 
         {/* Pricing */}
-        <section className="border-t bg-card/50 py-14">
+        <section id="pricing" className="border-t bg-card/50 py-14 scroll-mt-20">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
               <div>
@@ -220,7 +231,67 @@ export default function HomePage() {
             </div>
           </div>
         </section>
+
+        {/* Closing CTA */}
+        <section className="max-w-7xl mx-auto px-4 sm:px-6 pb-14">
+          <div className="relative overflow-hidden rounded-3xl border bg-gradient-to-br from-blue-600 to-indigo-700 px-6 py-10 text-center text-white shadow-lg sm:px-12">
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -right-16 -top-16 h-56 w-56 rounded-full bg-white/10 blur-3xl"
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -bottom-20 -left-10 h-56 w-56 rounded-full bg-indigo-400/20 blur-3xl"
+            />
+            <h2 className="relative text-2xl font-bold tracking-tight sm:text-3xl">
+              Ready to replace the spreadsheet?
+            </h2>
+            <p className="relative mx-auto mt-2 max-w-xl text-sm text-blue-100">
+              Set up your organization in minutes, or explore 15 live role demos
+              to see exactly how permissions and workflows behave.
+            </p>
+            <div className="relative mt-6 flex flex-wrap justify-center gap-3">
+              <Button
+                size="lg"
+                asChild
+                className="bg-white text-blue-700 shadow-sm hover:bg-blue-50"
+              >
+                <Link href="/register">
+                  Create your organization <ArrowRight className="h-4 w-4" />
+                </Link>
+              </Button>
+              <Button
+                size="lg"
+                variant="outline"
+                asChild
+                className="border-white/40 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+              >
+                <Link href="/login">Explore live demos</Link>
+              </Button>
+            </div>
+          </div>
+        </section>
       </main>
+
+      <footer className="border-t bg-card/60">
+        <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-3 px-4 py-7 text-xs text-muted-foreground sm:flex-row sm:px-6">
+          <div className="flex items-center gap-2">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-indigo-700 text-xs font-bold text-white">
+              H
+            </div>
+            <span>HostelOps · Trusted records for residential operations</span>
+          </div>
+          <nav className="flex flex-wrap items-center justify-center gap-4">
+            <Link href="/login" className="transition-colors hover:text-foreground">
+              Live demos
+            </Link>
+            <Link href="/register" className="transition-colors hover:text-foreground">
+              Start free
+            </Link>
+            <span>&copy; {new Date().getFullYear()} HostelOps</span>
+          </nav>
+        </div>
+      </footer>
     </div>
   );
 }

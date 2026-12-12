@@ -12,6 +12,7 @@ import {
   Users,
 } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
+import { AuthLoader } from "@/components/ui/auth-loader";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,6 +24,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PasswordInput } from "@/components/ui/password-input";
 
 const DEMO_GROUPS = [
   {
@@ -65,11 +67,18 @@ export default function LoginPage() {
   const [password, setPassword] = React.useState("Demo@1234");
   const [loading, setLoading] = React.useState(false);
   const [launchingEmail, setLaunchingEmail] = React.useState<string | null>(null);
+  const [signInKind, setSignInKind] = React.useState<"form" | "demo" | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
-  async function signIn(loginEmail: string, loginPass: string, redirectDest?: string) {
+  async function signIn(
+    loginEmail: string,
+    loginPass: string,
+    redirectDest?: string,
+    kind: "form" | "demo" = "form"
+  ) {
     setLoading(true);
     setLaunchingEmail(loginEmail);
+    setSignInKind(kind);
     setError(null);
     try {
       const res = await fetch("/api/auth/login", {
@@ -80,9 +89,14 @@ export default function LoginPage() {
       const data = await res.json();
       if (!res.ok) {
         setError(data.error?.message ?? "Sign in failed");
+        setLoading(false);
+        setLaunchingEmail(null);
+        setSignInKind(null);
         return;
       }
 
+      // Keep the loader visible while the destination route resolves; it clears
+      // automatically when this page unmounts after navigation.
       if (redirectDest) {
         router.push(redirectDest);
       } else {
@@ -96,14 +110,29 @@ export default function LoginPage() {
       router.refresh();
     } catch {
       setError("Could not sign in. Please check your connection and try again.");
-    } finally {
       setLoading(false);
       setLaunchingEmail(null);
+      setSignInKind(null);
     }
   }
 
+  const demoAccount = launchingEmail
+    ? DEMO_GROUPS.flatMap((grp) => grp.accounts).find((acct) => acct.email === launchingEmail)
+    : undefined;
+  const isDemoLaunch = signInKind === "demo" && Boolean(demoAccount);
+
   return (
     <div className="relative min-h-screen flex flex-col justify-center p-4 sm:p-6 bg-background overflow-hidden">
+      <AuthLoader
+        open={loading}
+        title={isDemoLaunch ? "Launching demo workspace" : "Signing you in"}
+        subtitle={
+          isDemoLaunch
+            ? `Opening the ${demoAccount?.label ?? "demo"} view and loading its permissions…`
+            : "Verifying your credentials and loading your workspace…"
+        }
+        badge={isDemoLaunch ? demoAccount?.email ?? null : signInKind ? launchingEmail : null}
+      />
       <div
         aria-hidden="true"
         className="pointer-events-none absolute -top-32 left-1/3 h-96 w-96 rounded-full bg-blue-500/8 blur-3xl"
@@ -151,6 +180,7 @@ export default function LoginPage() {
                   <Input
                     id="email"
                     type="email"
+                    autoComplete="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     required
@@ -158,9 +188,9 @@ export default function LoginPage() {
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="password">Password</Label>
-                  <Input
+                  <PasswordInput
                     id="password"
-                    type="password"
+                    autoComplete="current-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     required
@@ -221,7 +251,7 @@ export default function LoginPage() {
                             key={acct.email}
                             type="button"
                             disabled={loading}
-                            onClick={() => void signIn(acct.email, "Demo@1234", acct.dest)}
+                            onClick={() => void signIn(acct.email, "Demo@1234", acct.dest, "demo")}
                             className="group flex flex-col items-start text-left rounded-xl border bg-card p-3 hover:border-primary/50 hover:bg-secondary/50 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 cursor-pointer"
                           >
                             <div className="flex items-center justify-between w-full gap-2">

@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PageHeader } from "@/components/ui/page-header";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { formatDateTimeIN } from "@/lib/date";
@@ -119,21 +120,18 @@ export default function PlatformAndSupportPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">
-            Subscriptions, Limits & Support
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            You can still export your data during a grace period, even if a payment is late.
-          </p>
-        </div>
-        <Button variant="outline" size="sm" asChild>
-          <a href="/api/reports/finance?format=csv">
-            <Download className="h-3.5 w-3.5" /> Export Organization Data
-          </a>
-        </Button>
-      </div>
+      <PageHeader
+        eyebrow="Account"
+        title="Subscriptions, Limits & Support"
+        description="You can still export your data during a grace period, even if a payment is late."
+        actions={
+          <Button variant="outline" size="sm" asChild>
+            <a href="/api/reports/finance?format=csv">
+              <Download className="h-3.5 w-3.5" /> Export Organization Data
+            </a>
+          </Button>
+        }
+      />
 
       {error && <Alert variant="destructive">{error}</Alert>}
       {message && <Alert variant="success">{message}</Alert>}

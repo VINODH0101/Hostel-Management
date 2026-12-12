@@ -22,6 +22,7 @@ import {
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PageHeader } from "@/components/ui/page-header";
 import { Select } from "@/components/ui/select";
 import { CardGridSkeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/toast";
@@ -300,33 +301,30 @@ export default function RoomsAndBedsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">
-            Rooms & Beds
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            Prevents double booking. Cleaning and maintenance beds are not counted as available.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Select
-            aria-label="Select property"
-            className="w-56 h-9 text-xs"
-            value={propertyId}
-            onChange={(e) => setPropertyId(e.target.value)}
-          >
-            {properties.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name} ({p.code})
-              </option>
-            ))}
-          </Select>
-          <Button size="sm" onClick={() => setShowAddRoom(true)}>
-            <Plus className="h-4 w-4" /> Add Room & Beds
-          </Button>
-        </div>
-      </div>
+      <PageHeader
+        eyebrow="Inventory"
+        title="Rooms & Beds"
+        description="Prevents double booking. Cleaning and maintenance beds are not counted as available."
+        actions={
+          <>
+            <Select
+              aria-label="Select property"
+              className="h-9 w-56 text-xs"
+              value={propertyId}
+              onChange={(e) => setPropertyId(e.target.value)}
+            >
+              {properties.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.code})
+                </option>
+              ))}
+            </Select>
+            <Button size="sm" onClick={() => setShowAddRoom(true)}>
+              <Plus className="h-4 w-4" /> Add Room &amp; Beds
+            </Button>
+          </>
+        }
+      />
 
       {error && <Alert variant="destructive">{error}</Alert>}
 

@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PageHeader } from "@/components/ui/page-header";
 import { Select } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatDateTimeIN } from "@/lib/date";
@@ -286,32 +287,30 @@ export default function CampusAndGateOperationsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">
-            Campus, Gate, Utilities & Mess
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            Tools for the gate, utilities, and mess, matched to the enabled features for each property and staff access.
-          </p>
-        </div>
-        {properties.length > 0 && (
-          <Select
-            className="w-60 h-9 text-xs"
-            value={propertyId}
-            onChange={(e) => {
-              setPropertyId(e.target.value);
-              void loadData(e.target.value, role);
-            }}
-          >
-            {properties.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </Select>
-        )}
-      </div>
+      <PageHeader
+        eyebrow="Operations"
+        title="Campus, Gate, Utilities & Mess"
+        description="Tools for the gate, utilities, and mess, matched to the enabled features for each property and staff access."
+        actions={
+          properties.length > 0 ? (
+            <Select
+              aria-label="Select property"
+              className="h-9 w-60 text-xs"
+              value={propertyId}
+              onChange={(e) => {
+                setPropertyId(e.target.value);
+                void loadData(e.target.value, role);
+              }}
+            >
+              {properties.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </Select>
+          ) : null
+        }
+      />
 
       {error && <Alert variant="destructive">{error}</Alert>}
       {message && <Alert variant="success">{message}</Alert>}

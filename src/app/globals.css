@@ -125,6 +125,26 @@
   }
 }
 
+@keyframes auth-loader-bar {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(360%);
+  }
+}
+
+@keyframes slide-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
 * {
   border-color: var(--border);
 }
@@ -157,6 +177,30 @@ body {
   animation: overlay-in 150ms ease-out;
 }
 
+.auth-loader-bar {
+  width: 38%;
+  animation: auth-loader-bar 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.animate-slide-in-left {
+  animation: slide-in-left 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+/* Slim, theme-aware scrollbars for dense operational views */
+@supports (scrollbar-width: thin) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--muted-foreground) 30%, transparent)
+      transparent;
+  }
+}
+
 /* Accessible visible focus ring for keyboard navigation (WCAG 2.2 AA) */
 :focus-visible {
   outline: 2px solid var(--ring);
@@ -166,8 +210,15 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-in-up,
   .animate-dialog-in,
-  .animate-overlay-in {
+  .animate-overlay-in,
+  .animate-slide-in-left {
     animation: none;
+  }
+
+  .auth-loader-bar {
+    width: 100%;
+    animation: none;
+    opacity: 0.6;
   }
 }
 

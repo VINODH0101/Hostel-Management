@@ -21,6 +21,9 @@ export const metadata: Metadata = {
     "End-to-end hostel, PG, co-living, and institutional accommodation operations, financial ledger, and resident self-service platform.",
 };
 
+// Applied before paint so a saved dark theme never flashes light on reload.
+const themeBootstrap = `(function(){try{var s=localStorage.getItem("hostelops_theme");var d=s==="dark"||(!s&&window.matchMedia("(prefers-color-scheme: dark)").matches);var e=document.documentElement;e.classList.toggle("dark",d);e.style.colorScheme=d?"dark":"light";}catch(_){}})();`;
+
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -32,6 +35,9 @@ export default function RootLayout({
       className={`${jakartaSans.variable} ${jetbrainsMono.variable} h-full antialiased`}
       suppressHydrationWarning
     >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeBootstrap }} />
+      </head>
       <body className="min-h-full flex flex-col bg-background text-foreground selection:bg-primary/15 selection:text-primary">
         <ToastProvider>{children}</ToastProvider>
       </body>

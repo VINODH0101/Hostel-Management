@@ -66,4 +66,4 @@
 
 ## Phase 9 — Live Deployment
 - [x] Deployment configuration prepared (`vercel.json`, `docker-compose.yml`, `docs/DEPLOYMENT.md`)
-- [ ] Cloud PostgreSQL (Neon/Supabase) + Vercel deployment + live smoke verification (requires Vercel & cloud Postgres account connection)
+- [] Cloud PostgreSQL (Neon/Supabase) + Vercel deployment + live smoke verification (requires Vercel & cloud Postgres account connection)
