@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hostel
+      POSTGRES_PASSWORD: hostel_dev_password
+      POSTGRES_DB: hostel_ops
+    ports:
+      - "5432:5432"
+    volumes:
+      - hostel_pg_data:/var/lib/postgresql/data
+
+volumes:
+  hostel_pg_data:

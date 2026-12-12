@@ -1,0 +1,116 @@
+import { NextResponse } from "next/server";
+import { and, desc, eq } from "drizzle-orm";
+import { z } from "zod";
+import { db } from "@/db";
+import { payments, residents } from "@/db/schema";
+import { requireAuth, requirePermission } from "@/lib/auth/session";
+import { AppError, handleApiError } from "@/lib/errors";
+import {
+  createOnlineGatewayOrder,
+  recordConfirmedPayment,
+} from "@/lib/services/finance";
+
+export async function GET(request: Request) {
+  try {
+    const ctx = await requireAuth();
+    const url = new URL(request.url);
+    const propertyId = ctx.propertyId ?? url.searchParams.get("propertyId");
+
+    if (ctx.activeRole === "RESIDENT") {
+      const [resident] = await db
+        .select()
+        .from(residents)
+        .where(eq(residents.userId, ctx.userId))
+        .limit(1);
+      if (!resident) return NextResponse.json({ payments: [] });
+      const rows = await db
+        .select()
+        .from(payments)
+        .where(eq(payments.residentId, resident.id))
+        .orderBy(desc(payments.createdAt));
+      return NextResponse.json({ payments: rows });
+    }
+
+    requirePermission(ctx, "payment:read", {
+      organizationId: ctx.organizationId,
+      propertyId,
+    });
+    if (!ctx.organizationId) throw new AppError("Organization required", 400);
+
+    const rows = await db
+      .select({
+        id: payments.id,
+        receiptNumber: payments.receiptNumber,
+        residentId: payments.residentId,
+        residentName: residents.fullName,
+        propertyId: payments.propertyId,
+        method: payments.method,
+        status: payments.status,
+        category: payments.category,
+        amountPaise: payments.amountPaise,
+        gatewayFeePaise: payments.gatewayFeePaise,
+        netAmountPaise: payments.netAmountPaise,
+        utrReference: payments.utrReference,
+        gatewayOrderId: payments.gatewayOrderId,
+        gatewayPaymentId: payments.gatewayPaymentId,
+        paidAt: payments.paidAt,
+        createdAt: payments.createdAt,
+      })
+      .from(payments)
+      .innerJoin(residents, eq(payments.residentId, residents.id))
+      .where(
+        propertyId
+          ? and(
+              eq(payments.organizationId, ctx.organizationId),
+              eq(payments.propertyId, propertyId)
+            )
+          : eq(payments.organizationId, ctx.organizationId)
+      )
+      .orderBy(desc(payments.createdAt));
+
+    return NextResponse.json({ payments: rows });
+  } catch (error) {
+    return handleApiError(error);
+  }
+}
+
+const createPaymentSchema = z.object({
+  mode: z.enum(["OFFLINE_OR_PROOF", "ONLINE_GATEWAY_ORDER"]).default("OFFLINE_OR_PROOF"),
+  residentId: z.string().uuid(),
+  stayId: z.string().uuid().nullable().optional(),
+  amountPaise: z.number().int().positive(),
+  method: z.enum(["UPI", "CARD", "NETBANKING", "CASH", "BANK_TRANSFER"]),
+  category: z.enum(["RENT_DUES", "SECURITY_DEPOSIT", "ADVANCE"]).optional(),
+  idempotencyKey: z.string().min(4).max(120),
+  utrReference: z.string().max(120).optional(),
+  targetInvoiceId: z.string().uuid().optional(),
+  asProofPending: z.boolean().optional(),
+});
+
+export async function POST(request: Request) {
+  try {
+    const ctx = await requireAuth();
+    const body = createPaymentSchema.parse(await request.json());
+
+    if (body.mode === "ONLINE_GATEWAY_ORDER") {
+      if (body.method === "CASH" || body.method === "BANK_TRANSFER") {
+        throw new AppError("Online order requires UPI, CARD, or NETBANKING", 422);
+      }
+      const order = await createOnlineGatewayOrder(db, ctx, {
+        residentId: body.residentId,
+        stayId: body.stayId,
+        amountPaise: body.amountPaise,
+        method: body.method,
+        idempotencyKey: body.idempotencyKey,
+      });
+      return NextResponse.json({ payment: order }, { status: 201 });
+    }
+
+    const result = await recordConfirmedPayment(db, ctx, body);
+    return NextResponse.json(result, {
+      status: result.idempotentReplay ? 200 : 201,
+    });
+  } catch (error) {
+    return handleApiError(error);
+  }
+}
