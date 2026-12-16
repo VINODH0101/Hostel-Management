@@ -21,7 +21,7 @@ export function TableHeader({
 }: React.HTMLAttributes<HTMLTableSectionElement>) {
   return (
     <thead
-      className={cn("bg-muted/45 [&_tr]:border-b", className)}
+      className={cn("bg-muted/65 [&_tr]:border-b", className)}
       {...props}
     />
   );
@@ -46,7 +46,7 @@ export function TableRow({
   return (
     <tr
       className={cn(
-        "border-b border-border/70 transition-colors hover:bg-muted/35",
+        "border-b border-border/70 transition-colors hover:bg-primary/[0.03]",
         className
       )}
       {...props}

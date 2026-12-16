@@ -42,6 +42,7 @@ export type Permission =
   | "payment:read"
   | "payment:record"
   | "payment:verify"
+  | "payment:reverse"
   | "ledger:read"
   | "ledger:adjust"
   | "expense:manage"
@@ -73,6 +74,7 @@ export type Permission =
   | "platform:admin"
   | "support:grant_manage"
   | "export:read"
+  | "overview:read"
   | "resident:self"
   | "guardian:ward_read";
 
@@ -97,6 +99,7 @@ const PERMISSION_MAP: Record<RoleType, Permission[]> = {
     "payment:read",
     "payment:record",
     "payment:verify",
+    "payment:reverse",
     "ledger:read",
     "ledger:adjust",
     "expense:manage",
@@ -115,6 +118,7 @@ const PERMISSION_MAP: Record<RoleType, Permission[]> = {
     "utility:manage",
     "support:grant_manage",
     "export:read",
+    "overview:read",
     // Explicitly NO health_safeguarding:read or health_safeguarding:write per PRD Sec 7
   ],
   INSTITUTION_ADMIN: [
@@ -142,6 +146,7 @@ const PERMISSION_MAP: Record<RoleType, Permission[]> = {
     "visitor:manage",
     "utility:manage",
     "export:read",
+    "overview:read",
   ],
   HOSTEL_ADMIN: [
     "property:manage",
@@ -158,6 +163,8 @@ const PERMISSION_MAP: Record<RoleType, Permission[]> = {
     "payment:read",
     "payment:record",
     "ledger:read",
+    "finance:report",
+    "finance:approve_maker_checker",
     "checkout:initiate",
     "checkout:inspect",
     "checkout:deduct",
@@ -170,6 +177,7 @@ const PERMISSION_MAP: Record<RoleType, Permission[]> = {
     "utility:manage",
     "visitor:manage",
     "export:read",
+    "overview:read",
   ],
   WARDEN: [
     "bed:read",
@@ -184,6 +192,7 @@ const PERMISSION_MAP: Record<RoleType, Permission[]> = {
     "attendance:manage",
     "leave:approve_warden",
     "visitor:manage",
+    "overview:read",
   ],
   ACCOUNTANT: [
     "bed:read",
@@ -194,6 +203,7 @@ const PERMISSION_MAP: Record<RoleType, Permission[]> = {
     "payment:read",
     "payment:record",
     "payment:verify",
+    "payment:reverse",
     "ledger:read",
     "ledger:adjust",
     "expense:manage",
@@ -203,6 +213,7 @@ const PERMISSION_MAP: Record<RoleType, Permission[]> = {
     "checkout:refund",
     "utility:manage",
     "export:read",
+    "overview:read",
   ],
   SECURITY_STAFF: ["gate:verify", "visitor:manage"],
   MESS_STAFF: ["mess:manage"],
@@ -214,6 +225,7 @@ const PERMISSION_MAP: Record<RoleType, Permission[]> = {
     "resident:read",
     "resident:write",
     "resident:documents:read",
+    "overview:read",
   ],
   MEDICAL_SAFEGUARDING_OFFICER: [
     "resident:read",
@@ -309,3 +321,26 @@ export const ROLE_LABELS: Record<RoleType, string> = {
   RESIDENT: "Resident",
   PARENT_GUARDIAN: "Parent / Guardian",
 };
+
+/** Resolve the authorized initial dashboard route for a given role. */
+export function getDefaultHomeRoute(role?: RoleType | null): string {
+  switch (role) {
+    case "RESIDENT":
+      return "/portal";
+    case "PARENT_GUARDIAN":
+      return "/guardian";
+    case "MAINTENANCE_STAFF":
+      return "/maintenance";
+    case "HOUSEKEEPING_STAFF":
+      return "/checkout";
+    case "SECURITY_STAFF":
+    case "MESS_STAFF":
+    case "MEDICAL_SAFEGUARDING_OFFICER":
+      return "/operations";
+    case "PLATFORM_SUPER_ADMIN":
+    case "SUPPORT_OPERATOR":
+      return "/platform";
+    default:
+      return "/overview";
+  }
+}

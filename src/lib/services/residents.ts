@@ -1,6 +1,4 @@
 import crypto from "node:crypto";
-import fs from "node:fs/promises";
-import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import type { AppDatabase } from "@/db";
 import {
@@ -11,16 +9,102 @@ import {
 } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
 import { hashPassword, requirePermission, type AuthContext } from "@/lib/auth/session";
-import { getEnv } from "@/lib/env";
 import { AppError, ConflictError, ForbiddenError, NotFoundError } from "@/lib/errors";
+import { savePrivateUpload } from "@/lib/storage";
 
-const ALLOWED_MIME_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "application/pdf",
-]);
-const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
+export { savePrivateUpload };
+
+async function ensureResidentPortalUser(
+  tx: Parameters<Parameters<AppDatabase["transaction"]>[0]>[0],
+  input: {
+    organizationId: string;
+    propertyId: string;
+    grantedByUserId?: string;
+    existingUserId?: string | null;
+    fullName: string;
+    email: string;
+    phone: string;
+    password?: string;
+  }
+): Promise<string> {
+  const normalizedEmail = input.email.trim().toLowerCase();
+
+  if (input.existingUserId) {
+    if (input.password) {
+      const passwordHash = await hashPassword(input.password);
+      await tx
+        .update(users)
+        .set({
+          passwordHash,
+          fullName: input.fullName,
+          phone: input.phone,
+          emailVerifiedAt: new Date(),
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+        })
+        .where(eq(users.id, input.existingUserId));
+    }
+    return input.existingUserId;
+  }
+
+  const [existingUser] = await tx
+    .select()
+    .from(users)
+    .where(eq(users.email, normalizedEmail))
+    .limit(1);
+
+  let portalUserId: string;
+  if (existingUser) {
+    portalUserId = existingUser.id;
+    const updates: Record<string, unknown> = {};
+    if (!existingUser.emailVerifiedAt) {
+      updates.emailVerifiedAt = new Date();
+    }
+    if (input.password) {
+      updates.passwordHash = await hashPassword(input.password);
+    }
+    if (Object.keys(updates).length > 0) {
+      await tx.update(users).set(updates).where(eq(users.id, existingUser.id));
+    }
+  } else {
+    const passwordHash = await hashPassword(input.password ?? "Resident@123");
+    const [newUser] = await tx
+      .insert(users)
+      .values({
+        email: normalizedEmail,
+        phone: input.phone,
+        fullName: input.fullName,
+        passwordHash,
+        emailVerifiedAt: new Date(),
+      })
+      .returning();
+    portalUserId = newUser!.id;
+  }
+
+  const [existingRole] = await tx
+    .select({ id: roleAssignments.id })
+    .from(roleAssignments)
+    .where(
+      and(
+        eq(roleAssignments.userId, portalUserId),
+        eq(roleAssignments.organizationId, input.organizationId),
+        eq(roleAssignments.role, "RESIDENT")
+      )
+    )
+    .limit(1);
+
+  if (!existingRole) {
+    await tx.insert(roleAssignments).values({
+      userId: portalUserId,
+      organizationId: input.organizationId,
+      propertyId: input.propertyId,
+      role: "RESIDENT",
+      grantedByUserId: input.grantedByUserId ?? portalUserId,
+    });
+  }
+
+  return portalUserId;
+}
 
 export async function createOrResumeResidentOnboarding(
   dbClient: AppDatabase,
@@ -30,8 +114,8 @@ export async function createOrResumeResidentOnboarding(
     fullName: string;
     phone: string;
     email?: string | null;
-    emergencyContactName: string;
-    emergencyContactPhone: string;
+    emergencyContactName?: string;
+    emergencyContactPhone?: string;
     isMinor?: boolean;
     createPortalAccount?: boolean;
     portalPassword?: string;
@@ -45,6 +129,8 @@ export async function createOrResumeResidentOnboarding(
 
   const normalizedPhone = input.phone.trim();
   const normalizedEmail = input.email?.trim().toLowerCase() || null;
+  const cleanEcName = input.emergencyContactName?.trim() ?? "";
+  const cleanEcPhone = input.emergencyContactPhone?.trim() ?? "";
 
   const [existing] = await dbClient
     .select()
@@ -64,19 +150,35 @@ export async function createOrResumeResidentOnboarding(
       existing.onboardingStatus === "REJECTED"
     ) {
       // Resume interrupted onboarding without creating a duplicate resident record
-      const [updated] = await dbClient
-        .update(residents)
-        .set({
-          fullName: input.fullName,
-          email: normalizedEmail ?? existing.email,
-          emergencyContactName: input.emergencyContactName,
-          emergencyContactPhone: input.emergencyContactPhone,
-          updatedAt: new Date(),
-        })
-        .where(eq(residents.id, existing.id))
-        .returning();
+      return dbClient.transaction(async (tx) => {
+        const effectiveEmail = normalizedEmail ?? existing.email;
+        let userId = existing.userId;
+        if (input.createPortalAccount && effectiveEmail && !userId) {
+          userId = await ensureResidentPortalUser(tx, {
+            organizationId: ctx.organizationId!,
+            propertyId: existing.primaryPropertyId,
+            grantedByUserId: ctx.userId,
+            fullName: input.fullName,
+            email: effectiveEmail,
+            phone: normalizedPhone,
+            password: input.portalPassword,
+          });
+        }
+        const [updated] = await tx
+          .update(residents)
+          .set({
+            userId,
+            fullName: input.fullName,
+            email: effectiveEmail,
+            emergencyContactName: cleanEcName || existing.emergencyContactName,
+            emergencyContactPhone: cleanEcPhone || existing.emergencyContactPhone,
+            updatedAt: new Date(),
+          })
+          .where(eq(residents.id, existing.id))
+          .returning();
 
-      return { resident: updated!, resumed: true };
+        return { resident: updated!, resumed: true };
+      });
     }
 
     throw new ConflictError(
@@ -88,36 +190,14 @@ export async function createOrResumeResidentOnboarding(
   return dbClient.transaction(async (tx) => {
     let portalUserId: string | null = null;
     if (input.createPortalAccount && normalizedEmail) {
-      const [existingUser] = await tx
-        .select()
-        .from(users)
-        .where(eq(users.email, normalizedEmail))
-        .limit(1);
-
-      if (existingUser) {
-        portalUserId = existingUser.id;
-      } else {
-        const passwordHash = await hashPassword(
-          input.portalPassword ?? "Resident@123"
-        );
-        const [newUser] = await tx
-          .insert(users)
-          .values({
-            email: normalizedEmail,
-            phone: normalizedPhone,
-            fullName: input.fullName,
-            passwordHash,
-          })
-          .returning();
-        portalUserId = newUser!.id;
-      }
-
-      await tx.insert(roleAssignments).values({
-        userId: portalUserId,
+      portalUserId = await ensureResidentPortalUser(tx, {
         organizationId: ctx.organizationId!,
         propertyId: input.propertyId,
-        role: "RESIDENT",
         grantedByUserId: ctx.userId,
+        fullName: input.fullName,
+        email: normalizedEmail,
+        phone: normalizedPhone,
+        password: input.portalPassword,
       });
     }
 
@@ -131,8 +211,8 @@ export async function createOrResumeResidentOnboarding(
         fullName: input.fullName,
         phone: normalizedPhone,
         email: normalizedEmail,
-        emergencyContactName: input.emergencyContactName,
-        emergencyContactPhone: input.emergencyContactPhone,
+        emergencyContactName: cleanEcName,
+        emergencyContactPhone: cleanEcPhone,
         isMinor: input.isMinor ?? false,
         onboardingStatus: "INVITED",
         onboardingToken,
@@ -164,6 +244,7 @@ export async function resumeOnboardingByToken(
     emergencyContactPhone?: string;
     acceptAgreement?: boolean;
     submitForVerification?: boolean;
+    portalPassword?: string;
   }
 ) {
   const [resident] = await dbClient
@@ -178,49 +259,44 @@ export async function resumeOnboardingByToken(
   }
 
   const nextStatus = input.submitForVerification ? "SUBMITTED" : "IN_PROGRESS";
-  const [updated] = await dbClient
-    .update(residents)
-    .set({
-      fullName: input.fullName ?? resident.fullName,
-      email: input.email?.toLowerCase() ?? resident.email,
-      emergencyContactName:
-        input.emergencyContactName ?? resident.emergencyContactName,
-      emergencyContactPhone:
-        input.emergencyContactPhone ?? resident.emergencyContactPhone,
-      agreementAcceptedAt: input.acceptAgreement
-        ? resident.agreementAcceptedAt ?? new Date()
-        : resident.agreementAcceptedAt,
-      onboardingStatus: nextStatus,
-      updatedAt: new Date(),
-    })
-    .where(eq(residents.id, resident.id))
-    .returning();
+  const nextEmail = input.email?.trim().toLowerCase() || resident.email;
+  const nextName = input.fullName?.trim() || resident.fullName;
 
-  return updated!;
-}
+  return dbClient.transaction(async (tx) => {
+    let linkedUserId = resident.userId;
+    if (nextEmail && (input.portalPassword || (input.submitForVerification && !linkedUserId))) {
+      linkedUserId = await ensureResidentPortalUser(tx, {
+        organizationId: resident.organizationId,
+        propertyId: resident.primaryPropertyId,
+        existingUserId: resident.userId,
+        fullName: nextName,
+        email: nextEmail,
+        phone: resident.phone,
+        password: input.portalPassword,
+      });
+    }
 
-export async function savePrivateUpload(
-  organizationId: string,
-  subFolder: string,
-  file: { name: string; type: string; buffer: Buffer }
-): Promise<{ storageKey: string; sizeBytes: number }> {
-  if (!ALLOWED_MIME_TYPES.has(file.type)) {
-    throw new AppError(
-      `Unsupported file type "${file.type}". Allowed: JPEG, PNG, WebP, PDF.`,
-      415
-    );
-  }
-  if (file.buffer.byteLength > MAX_UPLOAD_BYTES) {
-    throw new AppError("File exceeds 5 MB maximum upload limit", 413);
-  }
+    const [updated] = await tx
+      .update(residents)
+      .set({
+        userId: linkedUserId,
+        fullName: nextName,
+        email: nextEmail,
+        emergencyContactName:
+          input.emergencyContactName ?? resident.emergencyContactName,
+        emergencyContactPhone:
+          input.emergencyContactPhone ?? resident.emergencyContactPhone,
+        agreementAcceptedAt: input.acceptAgreement
+          ? resident.agreementAcceptedAt ?? new Date()
+          : resident.agreementAcceptedAt,
+        onboardingStatus: nextStatus,
+        updatedAt: new Date(),
+      })
+      .where(eq(residents.id, resident.id))
+      .returning();
 
-  const ext = path.extname(file.name).replace(/[^a-zA-Z0-9.]/g, "") || ".bin";
-  const storageKey = `${organizationId}/${subFolder}/${crypto.randomUUID()}${ext}`;
-  const fullPath = path.resolve(getEnv().UPLOAD_DIR, storageKey);
-  await fs.mkdir(path.dirname(fullPath), { recursive: true });
-  await fs.writeFile(fullPath, file.buffer);
-
-  return { storageKey, sizeBytes: file.buffer.byteLength };
+    return updated!;
+  });
 }
 
 export async function attachResidentDocument(
@@ -247,6 +323,11 @@ export async function attachResidentDocument(
     if (resident.onboardingToken !== input.onboardingToken) {
       throw new ForbiddenError("Onboarding token mismatch");
     }
+    if (resident.onboardingStatus === "VERIFIED") {
+      throw new ForbiddenError(
+        "Onboarding is already verified; please sign in to upload additional documents"
+      );
+    }
   } else if (input.actorCtx) {
     const isSelf =
       input.actorCtx.activeRole === "RESIDENT" &&
@@ -261,11 +342,16 @@ export async function attachResidentDocument(
     throw new ForbiddenError("Authorization required to upload document");
   }
 
-  const saved = await savePrivateUpload(resident.organizationId, `residents/${resident.id}`, {
-    name: input.originalFilename,
-    type: input.mimeType,
-    buffer: input.buffer,
-  });
+  const saved = await savePrivateUpload(
+    resident.organizationId,
+    `residents/${resident.id}`,
+    {
+      name: input.originalFilename,
+      type: input.mimeType,
+      buffer: input.buffer,
+    },
+    dbClient
+  );
 
   const [doc] = await dbClient
     .insert(residentDocuments)
@@ -276,7 +362,7 @@ export async function attachResidentDocument(
       docRefMasked: input.docRefMasked ?? null,
       storageKey: saved.storageKey,
       originalFilename: input.originalFilename,
-      mimeType: input.mimeType,
+      mimeType: saved.verifiedMimeType,
       sizeBytes: saved.sizeBytes,
       verificationStatus: "PENDING",
     })
@@ -339,9 +425,22 @@ export async function reviewResidentDocument(
       .where(eq(residentDocuments.id, doc.id))
       .returning();
 
+    let linkedUserId = resident.userId;
+    if (decision === "VERIFIED" && !linkedUserId && resident.email) {
+      linkedUserId = await ensureResidentPortalUser(tx, {
+        organizationId: resident.organizationId,
+        propertyId: resident.primaryPropertyId,
+        grantedByUserId: ctx.userId,
+        fullName: resident.fullName,
+        email: resident.email,
+        phone: resident.phone,
+      });
+    }
+
     await tx
       .update(residents)
       .set({
+        userId: linkedUserId,
         onboardingStatus: decision === "VERIFIED" ? "VERIFIED" : "REJECTED",
         verificationNotes: reason ?? null,
         updatedAt: new Date(),
@@ -360,6 +459,92 @@ export async function reviewResidentDocument(
     });
 
     return updatedDoc!;
+  });
+}
+
+export async function verifyResidentOnboarding(
+  dbClient: AppDatabase,
+  ctx: AuthContext,
+  residentId: string,
+  decision: "VERIFIED" | "REJECTED",
+  reasonOrNotes?: string
+) {
+  const [resident] = await dbClient
+    .select()
+    .from(residents)
+    .where(eq(residents.id, residentId))
+    .limit(1);
+  if (!resident) throw new NotFoundError("Resident not found");
+
+  requirePermission(ctx, "resident:documents:verify", {
+    organizationId: resident.organizationId,
+    propertyId: resident.primaryPropertyId,
+  });
+
+  const cleanReason = reasonOrNotes?.trim() || "";
+  if (decision === "REJECTED" && !cleanReason) {
+    throw new AppError(
+      "Please provide a reason so the resident knows what to update",
+      422
+    );
+  }
+
+  return dbClient.transaction(async (tx) => {
+    let linkedUserId = resident.userId;
+    if (decision === "VERIFIED") {
+      if (!linkedUserId && resident.email) {
+        linkedUserId = await ensureResidentPortalUser(tx, {
+          organizationId: resident.organizationId,
+          propertyId: resident.primaryPropertyId,
+          grantedByUserId: ctx.userId,
+          fullName: resident.fullName,
+          email: resident.email,
+          phone: resident.phone,
+        });
+      }
+
+      await tx
+        .update(residentDocuments)
+        .set({
+          verificationStatus: "VERIFIED",
+          reviewedByUserId: ctx.userId,
+          reviewedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(residentDocuments.residentId, resident.id),
+            eq(residentDocuments.verificationStatus, "PENDING")
+          )
+        );
+    }
+
+    const [updated] = await tx
+      .update(residents)
+      .set({
+        userId: linkedUserId,
+        onboardingStatus: decision,
+        verificationNotes:
+          cleanReason || (decision === "VERIFIED" ? "Verified by hostel desk" : null),
+        updatedAt: new Date(),
+      })
+      .where(eq(residents.id, resident.id))
+      .returning();
+
+    await writeAuditLog(tx, {
+      organizationId: resident.organizationId,
+      propertyId: resident.primaryPropertyId,
+      actorUserId: ctx.userId,
+      actorRole: ctx.activeRole,
+      action:
+        decision === "VERIFIED"
+          ? "RESIDENT_ONBOARDING_VERIFIED"
+          : "RESIDENT_ONBOARDING_REJECTED",
+      entityType: "Resident",
+      entityId: resident.id,
+      reason: cleanReason || null,
+    });
+
+    return updated!;
   });
 }
 
@@ -395,4 +580,52 @@ export async function authorizeResidentDocumentRead(
   });
 
   return doc;
+}
+
+export async function regenerateResidentOnboardingLink(
+  dbClient: AppDatabase,
+  ctx: AuthContext,
+  residentId: string
+) {
+  const [resident] = await dbClient
+    .select()
+    .from(residents)
+    .where(eq(residents.id, residentId))
+    .limit(1);
+  if (!resident) throw new NotFoundError("Resident not found");
+
+  requirePermission(ctx, "resident:write", {
+    organizationId: resident.organizationId,
+    propertyId: resident.primaryPropertyId,
+  });
+
+  if (resident.onboardingStatus === "VERIFIED") {
+    throw new ConflictError(
+      "Resident onboarding is already verified; onboarding link cannot be reissued"
+    );
+  }
+
+  const onboardingToken = `ONB-${crypto.randomBytes(16).toString("hex")}`;
+  await dbClient
+    .update(residents)
+    .set({
+      onboardingToken,
+      updatedAt: new Date(),
+    })
+    .where(eq(residents.id, resident.id));
+
+  await writeAuditLog(dbClient, {
+    organizationId: resident.organizationId,
+    propertyId: resident.primaryPropertyId,
+    actorUserId: ctx.userId,
+    actorRole: ctx.activeRole,
+    action: "RESIDENT_ONBOARDING_LINK_ROTATED",
+    entityType: "Resident",
+    entityId: resident.id,
+  });
+
+  return {
+    residentId: resident.id,
+    onboardingPath: `/onboarding/${onboardingToken}`,
+  };
 }

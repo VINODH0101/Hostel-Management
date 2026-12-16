@@ -58,6 +58,21 @@ function isPgUniqueViolation(error: unknown): boolean {
 
 export function handleApiError(error: unknown): NextResponse {
   if (error instanceof AppError) {
+    const headers: Record<string, string> = {};
+    if (
+      error.statusCode === 429 &&
+      error.details &&
+      typeof (error.details as { retryAfterSeconds?: unknown }).retryAfterSeconds === "number"
+    ) {
+      headers["Retry-After"] = String(
+        Math.max(
+          1,
+          Math.ceil(
+            (error.details as { retryAfterSeconds: number }).retryAfterSeconds
+          )
+        )
+      );
+    }
     return NextResponse.json(
       {
         error: {
@@ -66,7 +81,7 @@ export function handleApiError(error: unknown): NextResponse {
           details: error.details,
         },
       },
-      { status: error.statusCode }
+      { status: error.statusCode, headers }
     );
   }
 

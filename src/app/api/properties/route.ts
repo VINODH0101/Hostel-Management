@@ -1,51 +1,54 @@
 import { NextResponse } from "next/server";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, asc, count, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { buildings, floors, properties } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { handleApiError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import { getPropertyOccupancySummary } from "@/lib/services/beds";
 import { createPropertyWithHierarchy } from "@/lib/services/organization";
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const ctx = await requireAuth();
+    const { page, limit, offset } = parsePagination(new URL(request.url), 50, 100);
     if (!ctx.organizationId) {
-      return NextResponse.json({ properties: [] });
+      return NextResponse.json({
+        properties: [],
+        pagination: buildPaginationMeta(page, limit, 0),
+      });
     }
 
-    const rows = await db
-      .select()
-      .from(properties)
-      .where(
-        ctx.propertyId
-          ? and(
-              eq(properties.organizationId, ctx.organizationId),
-              eq(properties.id, ctx.propertyId),
-              isNull(properties.archivedAt)
-            )
-          : and(
-              eq(properties.organizationId, ctx.organizationId),
-              isNull(properties.archivedAt)
-            )
-      );
+    const whereClause = ctx.propertyId
+      ? and(
+          eq(properties.organizationId, ctx.organizationId),
+          eq(properties.id, ctx.propertyId),
+          isNull(properties.archivedAt)
+        )
+      : and(
+          eq(properties.organizationId, ctx.organizationId),
+          isNull(properties.archivedAt)
+        );
+
+    const [[totalRow], rows] = await Promise.all([
+      db.select({ value: count() }).from(properties).where(whereClause),
+      db
+        .select()
+        .from(properties)
+        .where(whereClause)
+        .orderBy(asc(properties.createdAt), asc(properties.name))
+        .limit(limit)
+        .offset(offset),
+    ]);
 
     const enriched = await Promise.all(
       rows.map(async (p) => {
-        const occupancy = await getPropertyOccupancySummary(
-          db,
-          ctx.organizationId!,
-          p.id
-        );
-        const propBuildings = await db
-          .select()
-          .from(buildings)
-          .where(eq(buildings.propertyId, p.id));
-        const propFloors = await db
-          .select()
-          .from(floors)
-          .where(eq(floors.propertyId, p.id));
+        const [occupancy, propBuildings, propFloors] = await Promise.all([
+          getPropertyOccupancySummary(db, ctx.organizationId!, p.id),
+          db.select().from(buildings).where(eq(buildings.propertyId, p.id)),
+          db.select().from(floors).where(eq(floors.propertyId, p.id)),
+        ]);
         return {
           ...p,
           occupancy,
@@ -55,7 +58,10 @@ export async function GET() {
       })
     );
 
-    return NextResponse.json({ properties: enriched });
+    return NextResponse.json({
+      properties: enriched,
+      pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
+    });
   } catch (error) {
     return handleApiError(error);
   }

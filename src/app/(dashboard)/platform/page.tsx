@@ -2,6 +2,10 @@
 
 import * as React from "react";
 import { Download, LifeBuoy, Shield } from "lucide-react";
+import {
+  ActionFeedback,
+  type FeedbackState,
+} from "@/components/ui/action-feedback";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,37 +19,74 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageHeader } from "@/components/ui/page-header";
+import {
+  PaginationControls,
+  usePagination,
+} from "@/components/ui/pagination-controls";
 import { Select } from "@/components/ui/select";
+import { CardGridSkeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { useToast } from "@/components/ui/toast";
 import { formatDateTimeIN } from "@/lib/date";
+import { formatApiErrorMessage, readJsonSafe, toErrorMessage } from "@/lib/http";
 import { formatINR } from "@/lib/money";
 import { formatStatusLabel } from "@/lib/utils";
 
 export default function PlatformAndSupportPage() {
+  const { toast } = useToast();
   const [role, setRole] = React.useState("");
   const [data, setData] = React.useState<Record<string, unknown> | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [busy, setBusy] = React.useState(false);
   const [caseForm, setCaseForm] = React.useState({ subject: "", description: "" });
-  const [message, setMessage] = React.useState<string | null>(null);
+  const [orgsFeedback, setOrgsFeedback] = React.useState<FeedbackState>(null);
+  const [caseFeedback, setCaseFeedback] = React.useState<FeedbackState>(null);
   const [error, setError] = React.useState<string | null>(null);
 
   const load = React.useCallback(async () => {
-    const [meRes, plRes] = await Promise.all([
-      fetch("/api/auth/me"),
-      fetch("/api/platform"),
-    ]);
-    if (meRes.ok) setRole((await meRes.json()).user?.activeRole ?? "");
-    if (plRes.ok) setData(await plRes.json());
+    try {
+      const [meRes, plRes] = await Promise.all([
+        fetch("/api/auth/me"),
+        fetch("/api/platform"),
+      ]);
+      const [meJson, plJson] = await Promise.all([
+        meRes.ok ? readJsonSafe<{ user?: { activeRole?: string } }>(meRes) : null,
+        readJsonSafe<Record<string, unknown>>(plRes),
+      ]);
+      if (meJson) setRole(meJson.user?.activeRole ?? "");
+      if (plRes.ok && plJson) {
+        setData(plJson);
+      } else if (!plRes.ok) {
+        setError(formatApiErrorMessage(plJson, "Unable to load platform console"));
+      }
+    } catch (err) {
+      setError(toErrorMessage(err, "Unable to load platform console"));
+    }
   }, []);
 
   React.useEffect(() => {
     let active = true;
-    Promise.all([fetch("/api/auth/me"), fetch("/api/platform")]).then(
-      async ([meRes, plRes]) => {
+    Promise.all([fetch("/api/auth/me"), fetch("/api/platform")])
+      .then(async ([meRes, plRes]) => {
         if (!active) return;
-        if (meRes.ok) setRole((await meRes.json()).user?.activeRole ?? "");
-        if (plRes.ok) setData(await plRes.json());
-      }
-    );
+        const [meJson, plJson] = await Promise.all([
+          meRes.ok ? readJsonSafe<{ user?: { activeRole?: string } }>(meRes) : null,
+          readJsonSafe<Record<string, unknown>>(plRes),
+        ]);
+        if (!active) return;
+        if (meJson) setRole(meJson.user?.activeRole ?? "");
+        if (plRes.ok && plJson) {
+          setData(plJson);
+        } else if (!plRes.ok) {
+          setError(formatApiErrorMessage(plJson, "Unable to load platform data"));
+        }
+      })
+      .catch(() => {
+        if (active) setError("Unable to load platform data right now.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -53,20 +94,32 @@ export default function PlatformAndSupportPage() {
 
   async function submitSupportCase(e: React.FormEvent) {
     e.preventDefault();
-    setError(null);
-    const res = await fetch("/api/platform", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "CREATE_SUPPORT_CASE", ...caseForm }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      setError(json.error?.message ?? "Failed to create case");
-      return;
+    setCaseFeedback(null);
+    setBusy(true);
+    try {
+      const res = await fetch("/api/platform", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "CREATE_SUPPORT_CASE", ...caseForm }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Failed to create case");
+        setCaseFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Could not submit case", description: msg });
+        return;
+      }
+      setCaseForm({ subject: "", description: "" });
+      setCaseFeedback({ type: "success", text: "Support case submitted." });
+      toast({ variant: "success", title: "Support case submitted" });
+      await load();
+    } catch (err) {
+      const msg = toErrorMessage(err, "Failed to create case");
+      setCaseFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Could not submit case", description: msg });
+    } finally {
+      setBusy(false);
     }
-    setCaseForm({ subject: "", description: "" });
-    setMessage("Support case submitted.");
-    await load();
   }
 
   async function updateSub(
@@ -74,24 +127,37 @@ export default function PlatformAndSupportPage() {
     tier: string,
     status: string
   ) {
-    setError(null);
-    const res = await fetch("/api/platform", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "UPDATE_SUBSCRIPTION",
-        organizationId,
-        tier,
-        status,
-      }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      setError(json.error?.message ?? "Subscription update blocked");
-      return;
+    setOrgsFeedback(null);
+    setBusy(true);
+    try {
+      const res = await fetch("/api/platform", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "UPDATE_SUBSCRIPTION",
+          organizationId,
+          tier,
+          status,
+        }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Subscription update blocked");
+        setOrgsFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Subscription update blocked", description: msg });
+        return;
+      }
+      const msg = `Updated subscription to ${formatStatusLabel(tier)} (${formatStatusLabel(status)}).`;
+      setOrgsFeedback({ type: "success", text: msg });
+      toast({ variant: "success", title: "Subscription updated", description: msg });
+      await load();
+    } catch (err) {
+      const msg = toErrorMessage(err, "Subscription update failed");
+      setOrgsFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Subscription update failed", description: msg });
+    } finally {
+      setBusy(false);
     }
-    setMessage(`Updated subscription to ${formatStatusLabel(tier)} (${formatStatusLabel(status)}).`);
-    await load();
   }
 
   const orgs = (data?.orgs as Array<{ id: string; name: string; contactEmail: string }>) ?? [];
@@ -118,6 +184,9 @@ export default function PlatformAndSupportPage() {
     (data?.cases as Array<{ id: string; subject: string; description: string; status: string; createdAt: string }>) ??
     [];
 
+  const orgsPager = usePagination(orgs, 8);
+  const casesPager = usePagination(cases, 8);
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -134,7 +203,11 @@ export default function PlatformAndSupportPage() {
       />
 
       {error && <Alert variant="destructive">{error}</Alert>}
-      {message && <Alert variant="success">{message}</Alert>}
+
+      {loading ? (
+        <CardGridSkeleton count={3} />
+      ) : (
+        <>
 
       {singleSub && (
         <Card>
@@ -158,7 +231,11 @@ export default function PlatformAndSupportPage() {
           <h2 className="text-lg font-semibold flex items-center gap-2">
             <Shield className="h-4 w-4 text-primary" /> Organizations & Plans
           </h2>
-          {orgs.map((o) => {
+          <ActionFeedback
+            feedback={orgsFeedback}
+            onDismiss={() => setOrgsFeedback(null)}
+          />
+          {orgsPager.pagedItems.map((o) => {
             const sub = subs.find((s) => s.organizationId === o.id);
             return (
               <Card key={o.id}>
@@ -179,7 +256,7 @@ export default function PlatformAndSupportPage() {
                     <div className="flex flex-wrap gap-2 items-center">
                       <Select
                         aria-label="Tier"
-                        className="w-40 h-9 text-xs"
+                        className="h-9 w-full sm:w-48 text-xs"
                         defaultValue={sub.tier}
                         onChange={(e) => void updateSub(o.id, e.target.value, sub.status)}
                       >
@@ -212,6 +289,16 @@ export default function PlatformAndSupportPage() {
               </Card>
             );
           })}
+          <PaginationControls
+            page={orgsPager.page}
+            totalPages={orgsPager.totalPages}
+            totalItems={orgsPager.totalItems}
+            pageSize={orgsPager.pageSize}
+            onPageChange={orgsPager.setPage}
+            onPageSizeChange={orgsPager.setPageSize}
+            pageSizeOptions={[5, 8, 15, 25]}
+            itemLabel="organizations"
+          />
         </div>
       )}
 
@@ -222,9 +309,13 @@ export default function PlatformAndSupportPage() {
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
+          <ActionFeedback
+            feedback={caseFeedback}
+            onDismiss={() => setCaseFeedback(null)}
+          />
           {role !== "PLATFORM_SUPER_ADMIN" && (
-            <form onSubmit={submitSupportCase} className="space-y-3">
-              <div className="space-y-1">
+            <form onSubmit={submitSupportCase} className="space-y-4">
+              <div className="space-y-1.5">
                 <Label>Subject</Label>
                 <Input
                   required
@@ -232,7 +323,7 @@ export default function PlatformAndSupportPage() {
                   onChange={(e) => setCaseForm({ ...caseForm, subject: e.target.value })}
                 />
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <Label>Description</Label>
                 <Textarea
                   required
@@ -243,12 +334,12 @@ export default function PlatformAndSupportPage() {
                   }
                 />
               </div>
-              <Button type="submit">Open Support Ticket</Button>
+              <Button type="submit" isLoading={busy}>Open Support Ticket</Button>
             </form>
           )}
-          <div className="space-y-2 text-xs">
-            {cases.map((c) => (
-              <div key={c.id} className="rounded border p-3">
+          <div className="space-y-2.5 text-xs">
+            {casesPager.pagedItems.map((c) => (
+              <div key={c.id} className="rounded-xl border p-3.5 space-y-1.5">
                 <div className="flex justify-between">
                   <span className="font-semibold">{c.subject}</span>
                   <Badge variant="outline">{formatStatusLabel(c.status)}</Badge>
@@ -260,8 +351,20 @@ export default function PlatformAndSupportPage() {
               </div>
             ))}
           </div>
+          <PaginationControls
+            page={casesPager.page}
+            totalPages={casesPager.totalPages}
+            totalItems={casesPager.totalItems}
+            pageSize={casesPager.pageSize}
+            onPageChange={casesPager.setPage}
+            onPageSizeChange={casesPager.setPageSize}
+            pageSizeOptions={[5, 8, 15, 25]}
+            itemLabel="support cases"
+          />
         </CardContent>
       </Card>
+        </>
+      )}
     </div>
   );
 }

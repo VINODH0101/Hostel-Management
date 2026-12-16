@@ -17,7 +17,7 @@ import { requirePermission, type AuthContext } from "@/lib/auth/session";
 import { getMonthCycleKey } from "@/lib/date";
 import { AppError, ConflictError, NotFoundError } from "@/lib/errors";
 import { rupeesToPaise } from "@/lib/money";
-import { generateReferenceCode } from "@/lib/utils";
+import { nextSequentialDocumentNumber } from "./sequences";
 
 export type MigrationRawRow = Record<string, string | undefined>;
 
@@ -358,7 +358,15 @@ export async function commitMigrationBatch(
       }
 
       if (row.openingDuePaise > 0) {
-        const cycleKey = `OPENING-${getMonthCycleKey(input.asOfDate)}`;
+        const monthKey = getMonthCycleKey(input.asOfDate, property.timezone);
+        const cycleKey = `OPENING-${monthKey}`;
+        const invoiceNumber = await nextSequentialDocumentNumber(
+          tx,
+          property.organizationId,
+          "INV-OPN",
+          monthKey,
+          property.timezone
+        );
         const [inv] = await tx
           .insert(invoices)
           .values({
@@ -366,7 +374,7 @@ export async function commitMigrationBatch(
             propertyId: property.id,
             residentId: resident!.id,
             stayId: stay!.id,
-            invoiceNumber: generateReferenceCode("INV-OPN"),
+            invoiceNumber,
             cycleKey,
             cycleType: "MONTHLY",
             periodStart: input.asOfDate,

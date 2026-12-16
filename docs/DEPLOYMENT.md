@@ -1,6 +1,8 @@
-<!-- # Deploying HostelOps to Vercel — Start to End
+# Deploying HostelOps to Vercel — Start to End
 
 This guide takes you from a local checkout to a working production deployment at a public Vercel URL.
+
+Related guides: [Product Guide](./PRODUCT-GUIDE.md) · [Architecture](./ARCHITECTURE.md) · [WhatsApp Messaging Setup](./WHATSAPP-MESSAGING.md) · [Security & Compliance](./SECURITY-AND-COMPLIANCE.md) · [API Reference](./API-REFERENCE.md) · [AI Process Log](./AI-DEVELOPMENT-PROCESS.md)
 
 The app is a Next.js 16 application that needs a hosted PostgreSQL database. Local development can use the embedded PGlite database, but **production on Vercel must use a hosted PostgreSQL service** such as [Neon](https://neon.tech) or [Supabase](https://supabase.com). Vercel's serverless filesystem is temporary, so PGlite is not suitable there.
 
@@ -21,7 +23,7 @@ The app is a Next.js 16 application that needs a hosted PostgreSQL database. Loc
 1. Sign in at <https://neon.tech> and create a project.
 2. Choose a region close to your Vercel users (for India, Singapore is usually a good choice).
 3. Open **Connection Details** and copy **two** connection strings:
-luffwillbethekingofthepiratesandshankstoo
+
    | Use | Which string | Example |
    |---|---|---|
    | Application runtime (Vercel) | **Pooled** connection | `postgresql://user:pass@ep-xxx-pooler.region.aws.neon.tech/neondb?sslmode=require` |
@@ -202,8 +204,19 @@ npx vercel --prod
 | `DATABASE_URL` | Yes | **Pooled** PostgreSQL connection string (`postgresql://...sslmode=require`) |
 | `AUTH_SECRET` | Yes | Random 32+ character secret. Production refuses values starting with `dev-`. |
 | `GATEWAY_WEBHOOK_SECRET` | Yes | Random 24+ character secret used to verify payment callbacks. |
-| `NEXT_PUBLIC_APP_URL` | Yes | Your final site URL, e.g. `https://hostelops.vercel.app` or your custom domain. |
-| `UPLOAD_DIR` | No | Only relevant if you attach a persistent writable disk. See the storage note below. |
+| `NEXT_PUBLIC_APP_URL` | Yes | Your final HTTPS site URL, e.g. `https://hostelops.vercel.app` or your custom domain. |
+| `UPLOAD_STORAGE` | Recommended | `auto` (prefers Vercel Blob or S3 when configured; falls back to PostgreSQL `stored_file_blobs` if disk is read-only) |
+| `BLOB_READ_WRITE_TOKEN` | Recommended (or S3) | Token from Vercel **Storage → Blob** store for persistent KYC document storage |
+| `S3_BUCKET` / `S3_REGION` / `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` / `S3_ENDPOINT` | Alternative to Blob | AWS S3 or Cloudflare R2 credentials for SigV4 object storage |
+| `RESEND_API_KEY` / `EMAIL_FROM` | Recommended | Enables transactional emails (verification links, staff invites, resident onboarding, password setup/reset & rent alerts) |
+| `WHATSAPP_CLOUD_API_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` | Optional | Meta Cloud API credentials; unconfigured environments automatically fall back to `IN_APP` + `wa.me` links |
+| `WHATSAPP_WEBHOOK_VERIFY_TOKEN` / `WHATSAPP_APP_SECRET` / `WHATSAPP_RENT_TEMPLATE_NAME` / `WHATSAPP_NOTICE_TEMPLATE_NAME` | Optional | Meta webhook handshake & HMAC signature, plus optional Utility template names for cold outbound reminders |
+| `WHATSAPP_TEMPLATE_LANGUAGE` / `WHATSAPP_API_VERSION` / `WHATSAPP_DEFAULT_COUNTRY_CODE` | Optional (`en` / `v21.0` / `91`) | Template language, Graph API version, and default country dial code |
+| `CRON_SECRET` | Optional | Bearer / `x-cron-secret` token securing scheduled `/api/cron/rent-reminders` jobs |
+| `PAYMENT_GATEWAY_PROVIDER` | Optional (`auto`) | `auto` selects `razorpay` -> `upi_direct` -> `sandbox` |
+| `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` / `RAZORPAY_WEBHOOK_SECRET` | Optional | Enables live Razorpay Orders & `X-Razorpay-Signature` webhooks |
+| `MERCHANT_UPI_VPA` / `MERCHANT_UPI_NAME` | Optional | Enables direct NPCI UPI QR intents (`upi_direct`) without a PSP gateway |
+| `ENABLE_DEMO_LOGIN` | Optional | Leave unset (`false`) in production so demo credentials and one-click launchers remain hidden |
 
 Set these for **Production**. Also set them for **Preview** only if you want preview deployments to use the same database. Prefer a separate preview database if you use previews heavily.
 
@@ -222,22 +235,11 @@ Replace `YOUR-DOMAIN` with your Vercel URL.
    { "status": "ok", "service": "hostel-management", "timestamp": "..." }
    ```
 
-2. **Login page** — open `https://YOUR-DOMAIN/login`.
-3. Click **Quick Demo Sign-In** (only if you seeded demo data) and open the Owner workspace.
-4. Check these pages load without errors:
-   - `/overview`
-   - `/properties`
-   - `/rooms`
-   - `/residents`
-   - `/finance`
-   - `/checkout`
-   - `/maintenance`
-   - `/operations`
-   - `/staff`
-   - `/platform`
-5. Test a resident account from the demo launcher and confirm `/portal` loads.
-6. Test a guardian account and confirm `/guardian` loads.
-7. Create a room, invite a resident, and confirm the action succeeds.
+2. **Login & Demo pages** — open `https://YOUR-DOMAIN/login` and `https://YOUR-DOMAIN/demo` and verify that **Quick Demo Sign-In cards and demo credentials are hidden** (`/demo` shows "Live Demo Sandbox Disabled") in production.
+3. Register a new organization (confirm verification link delivery and `403 EMAIL_NOT_VERIFIED` before verification) or sign in with an existing verified account (`owner@demo.hostelops.in` and `director@demo.hostelops.in` co-approver if demo seed was intentionally loaded).
+4. Verify HTTP security headers (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy`, `Strict-Transport-Security`).
+5. Upload a resident PNG/PDF document on `/residents` or `/onboarding/[token]` and verify it downloads cleanly with `X-Content-Type-Options: nosniff` (and rejects non-image/PDF spoofed files with `415`).
+6. Check public & workspace routes load cleanly (`/login`, `/register`, `/verify-email`, `/reset-password`, plus `/overview`, `/properties`, `/rooms`, `/residents`, `/finance`, `/checkout`, `/maintenance`, `/communications`, `/operations`, `/staff`, `/platform`, `/portal`, `/guardian`).
 
 If `/api/health` returns `503`, the database connection is wrong. Check the `DATABASE_URL`, SSL mode, and that migrations were applied.
 
@@ -277,17 +279,24 @@ Migrations are intentionally **not** part of the Vercel build. Running them duri
 
 ## 8. Important limitations and how to handle them
 
-### Document uploads need persistent storage
+### Document storage on Vercel (Vercel Blob, S3/R2 & PostgreSQL fallback)
 
-The app currently writes resident documents to the local filesystem under `UPLOAD_DIR` (default `./.uploads`). On Vercel, function filesystems are read-only except `/tmp`, and `/tmp` is temporary. Uploaded documents will disappear after a cold start or redeploy.
+The app uses a multi-backend private upload adapter (`src/lib/storage`):
+1. **Vercel Blob (recommended on Vercel):** set `BLOB_READ_WRITE_TOKEN` (from **Storage → Blob**). Files are validated by magic bytes (PNG, JPEG, WebP, PDF, max 5 MB) and stored privately via Vercel Blob REST API (`blob:` keys).
+2. **S3 / Cloudflare R2:** set `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (and `S3_ENDPOINT` for R2/MinIO). Uses native AWS Signature V4 requests (`s3:` keys).
+3. **PostgreSQL `stored_file_blobs` fallback:** if running on Vercel without external object storage, local disk writes catch `EROFS`/`EACCES` or `UPLOAD_STORAGE=database` routes files into PostgreSQL `stored_file_blobs` (`db:` keys) so uploads never return a `500` error, while keeping database size modest.
+4. **Local disk (`UPLOAD_DIR`):** used in local development (`./.uploads`).
 
-For a demo deployment you can set:
+### WhatsApp Cloud API & In-App Fallback
 
-```text
-UPLOAD_DIR=/tmp/hostelops-uploads
-```
+Set `WHATSAPP_CLOUD_API_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, and `WHATSAPP_WEBHOOK_VERIFY_TOKEN` in Vercel env (plus optional `WHATSAPP_APP_SECRET`, `WHATSAPP_RENT_TEMPLATE_NAME`, `WHATSAPP_NOTICE_TEMPLATE_NAME`, and `CRON_SECRET`) and link the business number inside `/communications` to automatically dispatch onboarding invites, monthly rent alerts, payment receipts, ticket/gate-pass updates, direct resident messages, bulk announcements, and bulk rent reminders over Meta WhatsApp Graph API. In the Meta Developer Dashboard, point the WhatsApp Webhook Callback URL to `https://YOUR-DOMAIN/api/webhooks/whatsapp` using the exact `WHATSAPP_WEBHOOK_VERIFY_TOKEN` so delivery statuses and `STOP` opt-outs sync automatically. When unconfigured, disabled, opted-out, or experiencing Meta API outages, messages automatically fall back to `IN_APP` (`FALLBACK_IN_APP` with `WhatsAppBulkDesk` 1-click queue preserved). See [WHATSAPP-MESSAGING.md](./WHATSAPP-MESSAGING.md) for the complete capability and Utility template setup guide.
 
-This keeps uploads working within a single function instance but **does not persist them**. For production, connect an object-storage adapter (Vercel Blob, Amazon S3, Cloudflare R2, or Supabase Storage) before enabling resident document uploads. The rest of the application works without persistent uploads.
+### UPI & Payment Gateway Modes
+
+Configure `PAYMENT_GATEWAY_PROVIDER` (`auto` by default):
+- **Razorpay live/test:** Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET`, and configure your Razorpay Webhook URL to `https://YOUR-DOMAIN/api/webhooks/gateway` for `payment.captured`, `payment.failed`, and `refund.processed`.
+- **Direct UPI Intent (`upi_direct`):** Set `MERCHANT_UPI_VPA` (and optional `MERCHANT_UPI_NAME`) to generate scan-and-pay NPCI `upi://pay` QR codes with UTR proof reconciliation without paying gateway fees.
+- **Sandbox (`sandbox`):** Active automatically when neither Razorpay nor `MERCHANT_UPI_VPA` is configured; renders an interactive NPCI UPI QR preview plus signed webhook confirmation for demos (`simulationAllowed` is automatically disabled whenever live Razorpay or Direct UPI mode is active).
 
 ### Never use PGlite in production
 
@@ -312,7 +321,7 @@ Invoice PDFs, receipts, CSV/XLSX exports, and finance reports are generated insi
 | `Production deployment must set a strong AUTH_SECRET` | Still using the development default | Generate a new random secret and redeploy. |
 | `too many clients already` | Direct URL or connection pool exhaustion | Use the pooled Neon/Supabase URL. |
 | Login works but pages are empty | Demo seed not loaded or wrong database | Run `npm run db:seed` against the same production database, or register a new organization. |
-| Document upload returns an error | Local filesystem is read-only or missing | Set `UPLOAD_DIR=/tmp/...` for a demo, or connect persistent storage for production. |
+| Document upload returns `415` or storage error | Spoofed file magic bytes or missing storage credentials | Upload a valid PNG, JPEG, WebP, or PDF (`<= 5 MB`), and configure `BLOB_READ_WRITE_TOKEN`, `S3_*`, or `UPLOAD_STORAGE=database`. |
 | Migration command fails with a PGlite abort | A local dev server is holding `.pglite` | Stop `npm run dev`, close other Node processes, and rerun. |
 | Changes do not appear after deploy | Old production deployment cached | Trigger a redeploy in Vercel and hard-refresh the browser. |
 
@@ -330,10 +339,9 @@ Database migrations are forward-only. If a release changed the schema, restore t
 
 ## 11. Security checklist
 
-- [ ] `AUTH_SECRET` is at least 32 random characters and unique per environment.
-- [ ] `GATEWAY_WEBHOOK_SECRET` is unique and not the example value.
-- [ ] `.env` is not in Git history.
-- [ ] Database SSL is required.
-- [ ] Demo accounts are removed or disabled before real customer use.
-- [ ] Only trusted staff have access to the Vercel project and database dashboard.
-- [ ] Database backups and point-in-time recovery are enabled. -->
+- [x] Security headers (`X-Frame-Options`, CSP, HSTS, `nosniff`), rate limiting, account lockout, and email verification configured
+- [x] Demo quick-login UI automatically hidden when `NODE_ENV=production` (`ENABLE_DEMO_LOGIN` unset)
+- [ ] `AUTH_SECRET` and `GATEWAY_WEBHOOK_SECRET` are unique strong random strings in Vercel env
+- [ ] `.env`, `.pglite`, and `.uploads` are excluded from Git history
+- [ ] Production database migrations (`0000_*`, `0001_*`) applied over direct SSL URL with automated backups enabled
+- [ ] Persistent object storage (`BLOB_READ_WRITE_TOKEN` or `S3_*`) configured and verified on live Vercel deployment

@@ -1,26 +1,176 @@
 import crypto from "node:crypto";
-import { and, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, lte, ne } from "drizzle-orm";
 import type { AppDatabase } from "@/db";
 import {
   approvalRequests,
+  checkoutNotices,
   expenses,
   gatewaySettlements,
   invoiceLineItems,
   invoices,
   ledgerEntries,
+  organizations,
   paymentAllocations,
   payments,
   properties,
+  refundTransactions,
   residents,
   stays,
 } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
 import { requirePermission, type AuthContext } from "@/lib/auth/session";
-import { getDaysInMonth, getMonthCycleKey, inclusiveDayCount } from "@/lib/date";
+import {
+  DEFAULT_TIMEZONE,
+  getMonthCycleKey,
+  getZonedDateParts,
+  getZonedDayEnd,
+  getZonedMonthBounds,
+  inclusiveDayCount,
+} from "@/lib/date";
 import { getEnv } from "@/lib/env";
 import { AppError, ConflictError, ForbiddenError, NotFoundError } from "@/lib/errors";
-import { prorateAmountPaise } from "@/lib/money";
-import { generateReferenceCode } from "@/lib/utils";
+import { formatINR, prorateAmountPaise } from "@/lib/money";
+import {
+  buildGatewayCheckoutSession,
+  createProviderGatewayOrderId,
+  normalizeRazorpayWebhook,
+  verifyRazorpaySignature,
+  type GatewayCheckoutSession,
+  type NormalizedGatewayWebhookEvent,
+} from "@/lib/payments/gateway";
+import { nextSequentialDocumentNumber } from "./sequences";
+
+export const MAX_SINGLE_TRANSACTION_PAISE = 50_000_000; // ₹5,00,000 per single payment sanity ceiling
+
+async function assertPaymentWithinSanityLimits(
+  dbClient: Pick<AppDatabase, "select">,
+  input: {
+    organizationId: string;
+    residentId: string;
+    stayId?: string | null;
+    category: "RENT_DUES" | "SECURITY_DEPOSIT" | "ADVANCE";
+    amountPaise: number;
+    targetInvoiceId?: string;
+  }
+) {
+  if (input.amountPaise <= 0) {
+    throw new AppError("Payment amount must be greater than zero", 422);
+  }
+  if (input.amountPaise > MAX_SINGLE_TRANSACTION_PAISE) {
+    throw new AppError(
+      `Payment exceeds single-transaction sanity limit (₹${(MAX_SINGLE_TRANSACTION_PAISE / 100).toLocaleString("en-IN")})`,
+      422,
+      "AMOUNT_LIMIT_EXCEEDED"
+    );
+  }
+
+  const ledgerSummary = await getResidentLedgerSummary(
+    dbClient as AppDatabase,
+    input.organizationId,
+    input.residentId
+  );
+
+  if (input.category === "RENT_DUES") {
+    if (input.targetInvoiceId) {
+      const [inv] = await dbClient
+        .select()
+        .from(invoices)
+        .where(
+          and(
+            eq(invoices.id, input.targetInvoiceId),
+            eq(invoices.residentId, input.residentId),
+            ne(invoices.status, "VOID")
+          )
+        )
+        .limit(1);
+      if (!inv) throw new NotFoundError("Target invoice not found for resident");
+      const invDue = Math.max(0, inv.totalPaise - inv.paidPaise);
+      if (invDue <= 0 || input.amountPaise > invDue) {
+        throw new AppError(
+          `Payment amount (${formatINR(input.amountPaise)}) exceeds invoice balance due (${formatINR(invDue)})`,
+          422,
+          "AMOUNT_EXCEEDS_DUES"
+        );
+      }
+      return;
+    }
+
+    const openInvs = await dbClient
+      .select()
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.residentId, input.residentId),
+          inArray(invoices.status, ["ISSUED", "PARTIAL"])
+        )
+      );
+    const openInvoiceDuesPaise = openInvs.reduce(
+      (sum, inv) => sum + Math.max(0, inv.totalPaise - inv.paidPaise),
+      0
+    );
+    const maxDue = Math.max(
+      openInvoiceDuesPaise,
+      ledgerSummary.outstandingBalancePaise,
+      0
+    );
+    if (maxDue <= 0 || input.amountPaise > maxDue) {
+      throw new AppError(
+        `Payment amount (${formatINR(input.amountPaise)}) exceeds open dues balance (${formatINR(maxDue)}). Use Advance category for advance payments.`,
+        422,
+        "AMOUNT_EXCEEDS_DUES"
+      );
+    }
+    return;
+  }
+
+  const [stay] = input.stayId
+    ? await dbClient
+        .select()
+        .from(stays)
+        .where(and(eq(stays.id, input.stayId), eq(stays.residentId, input.residentId)))
+        .limit(1)
+    : await dbClient
+        .select()
+        .from(stays)
+        .where(and(eq(stays.residentId, input.residentId), eq(stays.status, "ACTIVE")))
+        .limit(1);
+
+  if (input.category === "SECURITY_DEPOSIT") {
+    if (stay && stay.depositPaise > 0) {
+      const remainingDeposit = Math.max(
+        0,
+        stay.depositPaise - ledgerSummary.depositHeldPaise
+      );
+      if (input.amountPaise > remainingDeposit) {
+        throw new AppError(
+          `Deposit payment (${formatINR(input.amountPaise)}) exceeds remaining deposit requirement (${formatINR(remainingDeposit)})`,
+          422,
+          "AMOUNT_EXCEEDS_DEPOSIT"
+        );
+      }
+    } else if (input.amountPaise > 25_000_000) {
+      throw new AppError(
+        "Security deposit exceeds ₹2,50,000 limit without an active stay schedule",
+        422,
+        "AMOUNT_LIMIT_EXCEEDED"
+      );
+    }
+    return;
+  }
+
+  // ADVANCE: cap at 12 months of stay rent (or ₹6,00,000 fallback)
+  const maxAdvance = Math.min(
+    MAX_SINGLE_TRANSACTION_PAISE,
+    Math.max(1_200_000, (stay?.monthlyRentPaise ?? 500_000) * 12)
+  );
+  if (input.amountPaise > maxAdvance) {
+    throw new AppError(
+      `Advance payment exceeds 12-month rent ceiling (${formatINR(maxAdvance)})`,
+      422,
+      "AMOUNT_LIMIT_EXCEEDED"
+    );
+  }
+}
 
 export async function generateBillingCycleForProperty(
   dbClient: AppDatabase,
@@ -48,30 +198,78 @@ export async function generateBillingCycleForProperty(
 
   const cycleDate = input.cycleDate ?? new Date();
   const cycleType = input.cycleType ?? "MONTHLY";
-  const monthKey = getMonthCycleKey(cycleDate, property.timezone);
+  const timezone = property.timezone || DEFAULT_TIMEZONE;
+  const monthKey = getMonthCycleKey(cycleDate, timezone);
   const [yrStr, moStr] = monthKey.split("-");
   const year = Number(yrStr);
   const month = Number(moStr);
-  const daysInMonth = getDaysInMonth(year, month);
-  const periodStart = new Date(Date.UTC(year, month - 1, 1, 0, 0, 0));
-  const periodEnd = new Date(Date.UTC(year, month - 1, daysInMonth, 23, 59, 59));
-  const dueDate = new Date(
-    Date.UTC(year, month - 1, Math.min(daysInMonth, input.dueInDays ?? 5), 23, 59, 59)
+  const { periodStart, periodEnd, daysInMonth } = getZonedMonthBounds(
+    year,
+    month,
+    timezone
+  );
+  const dueDate = getZonedDayEnd(
+    year,
+    month,
+    Math.min(daysInMonth, input.dueInDays ?? 5),
+    timezone
   );
   const cycleKey =
     cycleType === "MONTHLY" ? monthKey : `${cycleType}-${monthKey}`;
 
-  const activeStays = await dbClient
+  // Include ACTIVE stays and mid-month TRANSFERRED stays whose segment falls in this period
+  const candidateStays = await dbClient
     .select()
     .from(stays)
-    .where(and(eq(stays.propertyId, property.id), eq(stays.status, "ACTIVE")));
+    .where(
+      and(
+        eq(stays.propertyId, property.id),
+        inArray(stays.status, ["ACTIVE", "TRANSFERRED"])
+      )
+    );
+
+  // Process earlier stays first so transfer chains bill chronologically without overlap
+  candidateStays.sort(
+    (a, b) => a.billingStartDate.getTime() - b.billingStartDate.getTime()
+  );
 
   let createdCount = 0;
   let skippedCount = 0;
   const createdInvoiceIds: string[] = [];
 
-  for (const stay of activeStays) {
+  for (const stay of candidateStays) {
     if (stay.billingStartDate > periodEnd) {
+      skippedCount++;
+      continue;
+    }
+
+    if (stay.status === "TRANSFERRED") {
+      if (!stay.actualExitDate || stay.actualExitDate <= periodStart) {
+        skippedCount++;
+        continue;
+      }
+    }
+
+    const effectiveStart =
+      stay.billingStartDate > periodStart ? stay.billingStartDate : periodStart;
+
+    let effectiveEnd = periodEnd;
+    if (stay.status === "TRANSFERRED" && stay.actualExitDate) {
+      const exitParts = getZonedDateParts(stay.actualExitDate, timezone);
+      // Use day before transfer date so transfer day itself belongs solely to the new stay
+      const prevCal = new Date(Date.UTC(exitParts.year, exitParts.month - 1, exitParts.day - 1));
+      const dayBeforeExit = getZonedDayEnd(
+        prevCal.getUTCFullYear(),
+        prevCal.getUTCMonth() + 1,
+        prevCal.getUTCDate(),
+        timezone
+      );
+      if (dayBeforeExit < effectiveEnd) {
+        effectiveEnd = dayBeforeExit;
+      }
+    }
+
+    if (effectiveStart > effectiveEnd) {
       skippedCount++;
       continue;
     }
@@ -93,9 +291,32 @@ export async function generateBillingCycleForProperty(
       continue;
     }
 
-    const effectiveStart =
-      stay.billingStartDate > periodStart ? stay.billingStartDate : periodStart;
-    const activeDays = inclusiveDayCount(effectiveStart, periodEnd);
+    // Prevent transfer double-billing: if the resident already has a non-VOID invoice
+    // covering any overlapping day of [effectiveStart, effectiveEnd] in this cycle, skip.
+    const [overlappingInv] = await dbClient
+      .select({ id: invoices.id })
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.residentId, stay.residentId),
+          eq(invoices.cycleKey, cycleKey),
+          ne(invoices.status, "VOID"),
+          lte(invoices.periodStart, effectiveEnd),
+          gte(invoices.periodEnd, effectiveStart)
+        )
+      )
+      .limit(1);
+
+    if (overlappingInv) {
+      skippedCount++;
+      continue;
+    }
+
+    const activeDays = inclusiveDayCount(effectiveStart, effectiveEnd, timezone);
+    if (activeDays <= 0) {
+      skippedCount++;
+      continue;
+    }
     const multiplier =
       cycleType === "QUARTERLY"
         ? 3
@@ -110,15 +331,78 @@ export async function generateBillingCycleForProperty(
         ? prorateAmountPaise(stay.monthlyRentPaise, activeDays, daysInMonth)
         : stay.monthlyRentPaise * multiplier;
 
+    // Apply property late fee when resident has unpaid overdue invoice(s) from prior cycles
+    let lateFeePaise = 0;
+    let overdueInvoiceIds: string[] = [];
+    if (property.lateFeePaise > 0) {
+      const priorOverdue = await dbClient
+        .select()
+        .from(invoices)
+        .where(
+          and(
+            eq(invoices.residentId, stay.residentId),
+            eq(invoices.propertyId, property.id),
+            inArray(invoices.status, ["ISSUED", "PARTIAL"]),
+            lt(invoices.dueDate, cycleDate),
+            ne(invoices.cycleKey, cycleKey)
+          )
+        );
+      const unpaidOverdue = priorOverdue.filter(
+        (inv) => inv.totalPaise - inv.paidPaise > 0
+      );
+      if (unpaidOverdue.length > 0) {
+        // Ensure late fee isn't already billed for this resident in this cycleKey
+        const existingCycleInvs = await dbClient
+          .select({ id: invoices.id })
+          .from(invoices)
+          .where(
+            and(
+              eq(invoices.residentId, stay.residentId),
+              eq(invoices.cycleKey, cycleKey),
+              ne(invoices.status, "VOID")
+            )
+          );
+        const alreadyChargedLateFee =
+          existingCycleInvs.length > 0
+            ? (
+                await dbClient
+                  .select({ id: invoiceLineItems.id })
+                  .from(invoiceLineItems)
+                  .where(
+                    and(
+                      inArray(
+                        invoiceLineItems.invoiceId,
+                        existingCycleInvs.map((i) => i.id)
+                      ),
+                      eq(invoiceLineItems.category, "LATE_FEE")
+                    )
+                  )
+                  .limit(1)
+              ).length > 0
+            : false;
+
+        if (!alreadyChargedLateFee) {
+          lateFeePaise = property.lateFeePaise;
+          overdueInvoiceIds = unpaidOverdue.map((i) => i.id);
+        }
+      }
+    }
+
     const extraPaise = input.extraChargePaise ?? 0;
-    const totalPaise = baseRentPaise + extraPaise;
+    const totalPaise = baseRentPaise + extraPaise + lateFeePaise;
     if (totalPaise <= 0) {
       skippedCount++;
       continue;
     }
 
     const invoiceId = await dbClient.transaction(async (tx) => {
-      const invoiceNumber = generateReferenceCode("INV");
+      const invoiceNumber = await nextSequentialDocumentNumber(
+        tx,
+        property.organizationId,
+        "INV",
+        monthKey,
+        timezone
+      );
       const [inv] = await tx
         .insert(invoices)
         .values({
@@ -129,8 +413,8 @@ export async function generateBillingCycleForProperty(
           invoiceNumber,
           cycleKey,
           cycleType,
-          periodStart,
-          periodEnd,
+          periodStart: effectiveStart,
+          periodEnd: effectiveEnd,
           dueDate,
           status: "ISSUED",
           subtotalPaise: totalPaise,
@@ -144,6 +428,7 @@ export async function generateBillingCycleForProperty(
         category: string;
         description: string;
         amountPaise: number;
+        metadata?: Record<string, unknown>;
       }> = [
         {
           invoiceId: inv!.id,
@@ -162,6 +447,16 @@ export async function generateBillingCycleForProperty(
           category: "EXTRA",
           description: input.extraChargeLabel || "Recurring Facility Charge",
           amountPaise: extraPaise,
+        });
+      }
+
+      if (lateFeePaise > 0) {
+        lines.push({
+          invoiceId: inv!.id,
+          category: "LATE_FEE",
+          description: `Late payment fee (${overdueInvoiceIds.length} overdue invoice(s))`,
+          amountPaise: lateFeePaise,
+          metadata: { overdueInvoiceIds },
         });
       }
 
@@ -228,8 +523,11 @@ export async function createLedgerAdjustment(
     approvalRequestId?: string;
   }
 ) {
-  if (input.amountPaise <= 0) {
-    throw new AppError("Adjustment amount must be positive", 422);
+  if (input.amountPaise <= 0 || input.amountPaise > MAX_SINGLE_TRANSACTION_PAISE) {
+    throw new AppError(
+      "Adjustment amount must be positive and within single-transaction limits",
+      422
+    );
   }
   const [invoice] = await dbClient
     .select()
@@ -237,11 +535,25 @@ export async function createLedgerAdjustment(
     .where(eq(invoices.id, input.invoiceId))
     .limit(1);
   if (!invoice) throw new NotFoundError("Invoice not found");
+  if (invoice.status === "VOID") {
+    throw new ConflictError("Cannot post adjustments against a VOID invoice");
+  }
 
   requirePermission(ctx, "ledger:adjust", {
     organizationId: invoice.organizationId,
     propertyId: invoice.propertyId,
   });
+
+  if (input.direction === "CREDIT") {
+    const remainingDue = Math.max(0, invoice.totalPaise - invoice.paidPaise);
+    if (input.amountPaise > remainingDue) {
+      throw new AppError(
+        `Credit adjustment (${formatINR(input.amountPaise)}) cannot exceed invoice balance due (${formatINR(remainingDue)})`,
+        422,
+        "AMOUNT_EXCEEDS_DUES"
+      );
+    }
+  }
 
   const [property] = await dbClient
     .select()
@@ -252,6 +564,23 @@ export async function createLedgerAdjustment(
   const threshold = property?.makerCheckerThresholdPaise ?? 100_000;
   if (input.direction === "CREDIT" && input.amountPaise > threshold) {
     if (!input.approvalRequestId) {
+      const [existingPending] = await dbClient
+        .select()
+        .from(approvalRequests)
+        .where(
+          and(
+            eq(approvalRequests.organizationId, invoice.organizationId),
+            eq(approvalRequests.requestType, "DISCOUNT"),
+            eq(approvalRequests.targetEntityId, invoice.id),
+            eq(approvalRequests.amountPaise, input.amountPaise),
+            eq(approvalRequests.status, "PENDING")
+          )
+        )
+        .limit(1);
+      if (existingPending) {
+        return { pendingApproval: true, approvalRequest: existingPending };
+      }
+
       const [req] = await dbClient
         .insert(approvalRequests)
         .values({
@@ -267,23 +596,38 @@ export async function createLedgerAdjustment(
         .returning();
       return { pendingApproval: true, approvalRequest: req! };
     }
-
-    const [approval] = await dbClient
-      .select()
-      .from(approvalRequests)
-      .where(
-        and(
-          eq(approvalRequests.id, input.approvalRequestId),
-          eq(approvalRequests.status, "APPROVED")
-        )
-      )
-      .limit(1);
-    if (!approval || approval.reviewedByUserId === approval.requestedByUserId) {
-      throw new ForbiddenError("Valid maker-checker approval from a different user is required");
-    }
   }
 
   return dbClient.transaction(async (tx) => {
+    if (input.direction === "CREDIT" && input.amountPaise > threshold) {
+      const [claimed] = await tx
+        .update(approvalRequests)
+        .set({ consumedAt: new Date(), consumedByUserId: ctx.userId })
+        .where(
+          and(
+            eq(approvalRequests.id, input.approvalRequestId!),
+            eq(approvalRequests.organizationId, invoice.organizationId),
+            eq(approvalRequests.propertyId, invoice.propertyId),
+            eq(approvalRequests.requestType, "DISCOUNT"),
+            eq(approvalRequests.targetEntityId, invoice.id),
+            eq(approvalRequests.amountPaise, input.amountPaise),
+            eq(approvalRequests.status, "APPROVED"),
+            isNull(approvalRequests.consumedAt)
+          )
+        )
+        .returning();
+
+      if (
+        !claimed ||
+        !claimed.reviewedByUserId ||
+        claimed.reviewedByUserId === claimed.requestedByUserId
+      ) {
+        throw new ForbiddenError(
+          "Valid, unused maker-checker approval matching this invoice and exact credit amount is required"
+        );
+      }
+    }
+
     await tx.insert(ledgerEntries).values({
       organizationId: invoice.organizationId,
       propertyId: invoice.propertyId,
@@ -415,6 +759,8 @@ export async function recordConfirmedPayment(
   // Client-submitted offline proof cannot auto-succeed!
   const shouldWaitVerification = isResidentSelf || Boolean(input.asProofPending);
 
+  const category = input.category ?? "RENT_DUES";
+
   const [existing] = await dbClient
     .select()
     .from(payments)
@@ -430,10 +776,22 @@ export async function recordConfirmedPayment(
     return { payment: existing, idempotentReplay: true };
   }
 
-  const category = input.category ?? "RENT_DUES";
+  await assertPaymentWithinSanityLimits(dbClient, {
+    organizationId: resident.organizationId,
+    residentId: resident.id,
+    stayId: input.stayId,
+    category,
+    amountPaise: input.amountPaise,
+    targetInvoiceId: input.targetInvoiceId,
+  });
 
   return dbClient.transaction(async (tx) => {
     const status = shouldWaitVerification ? "PENDING_VERIFICATION" : "SUCCEEDED";
+    const receiptNumber = await nextSequentialDocumentNumber(
+      tx,
+      resident.organizationId,
+      "RCPT"
+    );
     const [payment] = await tx
       .insert(payments)
       .values({
@@ -441,7 +799,7 @@ export async function recordConfirmedPayment(
         propertyId: resident.primaryPropertyId,
         residentId: resident.id,
         stayId: input.stayId ?? null,
-        receiptNumber: generateReferenceCode("RCPT"),
+        receiptNumber,
         method: input.method,
         status,
         category,
@@ -473,6 +831,11 @@ export async function recordConfirmedPayment(
           description: `Security deposit collected (${payment!.receiptNumber})`,
           createdByUserId: ctx.userId,
         });
+        await syncOpenCheckoutDepositFromLedger(
+          tx,
+          resident.organizationId,
+          resident.id
+        );
       } else {
         await allocatePaymentToOpenInvoices(
           tx,
@@ -594,6 +957,14 @@ export async function verifyOfflinePaymentProof(
       throw new ConflictError("Payment status changed concurrently");
     }
 
+    await assertPaymentWithinSanityLimits(tx, {
+      organizationId: payment.organizationId,
+      residentId: payment.residentId,
+      stayId: payment.stayId,
+      category: payment.category as "RENT_DUES" | "SECURITY_DEPOSIT" | "ADVANCE",
+      amountPaise: payment.amountPaise,
+    });
+
     if (payment.category === "SECURITY_DEPOSIT") {
       await tx.insert(ledgerEntries).values({
         organizationId: payment.organizationId,
@@ -608,6 +979,11 @@ export async function verifyOfflinePaymentProof(
         description: `Verified deposit proof (${payment.receiptNumber})`,
         createdByUserId: ctx.userId,
       });
+      await syncOpenCheckoutDepositFromLedger(
+        tx,
+        payment.organizationId,
+        payment.residentId
+      );
     } else {
       await allocatePaymentToOpenInvoices(
         tx,
@@ -651,7 +1027,7 @@ export function signGatewayWebhookPayload(rawBody: string): string {
     .digest("hex");
 }
 
-export async function createOnlineGatewayOrder(
+async function createOnlineGatewayOrderInternal(
   dbClient: AppDatabase,
   ctx: AuthContext,
   input: {
@@ -679,6 +1055,13 @@ export async function createOnlineGatewayOrder(
     });
   }
 
+  const [org] = await dbClient
+    .select({ name: organizations.name })
+    .from(organizations)
+    .where(eq(organizations.id, resident.organizationId))
+    .limit(1);
+  const organizationName = org?.name ?? "HostelOps";
+
   const [existing] = await dbClient
     .select()
     .from(payments)
@@ -689,51 +1072,102 @@ export async function createOnlineGatewayOrder(
       )
     )
     .limit(1);
-  if (existing) return existing;
+  if (existing) return { payment: existing, organizationName };
 
-  const gatewayOrderId = `ord_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
-  const [payment] = await dbClient
-    .insert(payments)
-    .values({
-      organizationId: resident.organizationId,
-      propertyId: resident.primaryPropertyId,
-      residentId: resident.id,
-      stayId: input.stayId ?? null,
-      receiptNumber: generateReferenceCode("RCPT"),
-      method: input.method,
-      status: "PENDING",
-      category: "RENT_DUES",
-      amountPaise: input.amountPaise,
-      gatewayFeePaise: 0,
-      netAmountPaise: input.amountPaise,
-      idempotencyKey: input.idempotencyKey,
-      gatewayOrderId,
-      createdByUserId: ctx.userId,
-    })
-    .returning();
+  await assertPaymentWithinSanityLimits(dbClient, {
+    organizationId: resident.organizationId,
+    residentId: resident.id,
+    stayId: input.stayId,
+    category: "RENT_DUES",
+    amountPaise: input.amountPaise,
+  });
 
-  return payment!;
+  const { gatewayOrderId } = await createProviderGatewayOrderId({
+    amountPaise: input.amountPaise,
+    idempotencyKey: input.idempotencyKey,
+    residentName: resident.fullName,
+    organizationName,
+  });
+
+  const payment = await dbClient.transaction(async (tx) => {
+    const receiptNumber = await nextSequentialDocumentNumber(
+      tx,
+      resident.organizationId,
+      "RCPT"
+    );
+    const [created] = await tx
+      .insert(payments)
+      .values({
+        organizationId: resident.organizationId,
+        propertyId: resident.primaryPropertyId,
+        residentId: resident.id,
+        stayId: input.stayId ?? null,
+        receiptNumber,
+        method: input.method,
+        status: "PENDING",
+        category: "RENT_DUES",
+        amountPaise: input.amountPaise,
+        gatewayFeePaise: 0,
+        netAmountPaise: input.amountPaise,
+        idempotencyKey: input.idempotencyKey,
+        gatewayOrderId,
+        createdByUserId: ctx.userId,
+      })
+      .returning();
+
+    return created!;
+  });
+
+  return { payment, organizationName };
 }
 
-export async function processSignedGatewayWebhook(
+export async function createOnlineGatewayOrder(
   dbClient: AppDatabase,
-  rawBody: string,
-  signatureHex: string
-) {
-  const expected = signGatewayWebhookPayload(rawBody);
-  const sigBuf = Buffer.from(signatureHex, "utf8");
-  const expBuf = Buffer.from(expected, "utf8");
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    throw new ForbiddenError("Invalid gateway webhook signature");
+  ctx: AuthContext,
+  input: {
+    residentId: string;
+    stayId?: string | null;
+    amountPaise: number;
+    method: "UPI" | "CARD" | "NETBANKING";
+    idempotencyKey: string;
   }
+) {
+  const { payment } = await createOnlineGatewayOrderInternal(dbClient, ctx, input);
+  return payment;
+}
 
-  const payload = JSON.parse(rawBody) as {
-    event: "payment.captured" | "payment.failed" | "payment.reversed";
-    gatewayOrderId: string;
-    gatewayPaymentId: string;
-    gatewayFeePaise?: number;
-  };
+export async function createOnlineGatewayCheckout(
+  dbClient: AppDatabase,
+  ctx: AuthContext,
+  input: {
+    residentId: string;
+    stayId?: string | null;
+    amountPaise: number;
+    method: "UPI" | "CARD" | "NETBANKING";
+    idempotencyKey: string;
+  }
+): Promise<{
+  payment: typeof payments.$inferSelect;
+  gatewayCheckout: GatewayCheckoutSession;
+}> {
+  const { payment, organizationName } = await createOnlineGatewayOrderInternal(
+    dbClient,
+    ctx,
+    input
+  );
+  const gatewayCheckout = buildGatewayCheckoutSession({
+    gatewayOrderId: payment.gatewayOrderId ?? payment.receiptNumber,
+    receiptNumber: payment.receiptNumber,
+    amountPaise: payment.amountPaise,
+    organizationName,
+  });
+  return { payment, gatewayCheckout };
+}
 
+async function applyGatewayEventToLedger(
+  dbClient: AppDatabase,
+  payload: NormalizedGatewayWebhookEvent
+) {
   return dbClient.transaction(async (tx) => {
     const [existingByPayId] = await tx
       .select()
@@ -749,11 +1183,19 @@ export async function processSignedGatewayWebhook(
       return { payment: existingByPayId, idempotentReplay: true };
     }
 
-    const [payment] = await tx
-      .select()
-      .from(payments)
-      .where(eq(payments.gatewayOrderId, payload.gatewayOrderId))
-      .limit(1);
+    let payment = payload.gatewayOrderId
+      ? (
+          await tx
+            .select()
+            .from(payments)
+            .where(eq(payments.gatewayOrderId, payload.gatewayOrderId))
+            .limit(1)
+        )[0]
+      : undefined;
+
+    if (!payment && payload.gatewayPaymentId) {
+      payment = existingByPayId;
+    }
     if (!payment) throw new NotFoundError("Gateway order not found");
 
     if (payload.event === "payment.captured") {
@@ -863,7 +1305,8 @@ export async function processSignedGatewayWebhook(
         propertyId: payment.propertyId,
         residentId: payment.residentId,
         stayId: payment.stayId,
-        accountType: "RECEIVABLE",
+        accountType:
+          payment.category === "SECURITY_DEPOSIT" ? "DEPOSIT_LIABILITY" : "RECEIVABLE",
         direction: "DEBIT",
         amountPaise: payment.amountPaise,
         referenceType: "PAYMENT_REVERSAL",
@@ -874,6 +1317,171 @@ export async function processSignedGatewayWebhook(
     }
 
     return { payment: reversed ?? payment, idempotentReplay: false };
+  });
+}
+
+export async function processSignedGatewayWebhook(
+  dbClient: AppDatabase,
+  rawBody: string,
+  signatureHex: string
+) {
+  const expected = signGatewayWebhookPayload(rawBody);
+  const sigBuf = Buffer.from(signatureHex, "utf8");
+  const expBuf = Buffer.from(expected, "utf8");
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    throw new ForbiddenError("Invalid gateway webhook signature");
+  }
+
+  const payload = JSON.parse(rawBody) as NormalizedGatewayWebhookEvent;
+  return applyGatewayEventToLedger(dbClient, payload);
+}
+
+export async function processRazorpayWebhook(
+  dbClient: AppDatabase,
+  rawBody: string,
+  razorpaySignatureHex: string
+) {
+  verifyRazorpaySignature(rawBody, razorpaySignatureHex);
+  const normalized = normalizeRazorpayWebhook(rawBody);
+  if (!normalized) {
+    return { ignored: true, idempotentReplay: true };
+  }
+  return applyGatewayEventToLedger(dbClient, normalized);
+}
+
+export async function reversePayment(
+  dbClient: AppDatabase,
+  ctx: AuthContext,
+  paymentId: string,
+  reason: string
+) {
+  if (!reason.trim() || reason.trim().length < 3) {
+    throw new AppError("Reversal reason is required (min 3 characters)", 422);
+  }
+
+  const [payment] = await dbClient
+    .select()
+    .from(payments)
+    .where(eq(payments.id, paymentId))
+    .limit(1);
+  if (!payment) throw new NotFoundError("Payment not found");
+
+  requirePermission(ctx, "payment:reverse", {
+    organizationId: payment.organizationId,
+    propertyId: payment.propertyId,
+  });
+
+  if (payment.status !== "SUCCEEDED") {
+    throw new ConflictError(`Only SUCCEEDED payments can be reversed (current status: ${payment.status})`);
+  }
+
+  return dbClient.transaction(async (tx) => {
+    if (payment.category === "SECURITY_DEPOSIT") {
+      const summary = await getResidentLedgerSummary(
+        tx as unknown as AppDatabase,
+        payment.organizationId,
+        payment.residentId
+      );
+      if (summary.depositHeldPaise < payment.amountPaise) {
+        throw new ConflictError(
+          "Cannot reverse deposit payment because part or all of the deposit has already been settled/deducted"
+        );
+      }
+      if (payment.stayId) {
+        const [notice] = await tx
+          .select()
+          .from(checkoutNotices)
+          .where(eq(checkoutNotices.stayId, payment.stayId))
+          .limit(1);
+        if (notice) {
+          const [refund] = await tx
+            .select()
+            .from(refundTransactions)
+            .where(eq(refundTransactions.checkoutNoticeId, notice.id))
+            .limit(1);
+          if (refund) {
+            throw new ConflictError(
+              "Cannot reverse security deposit after checkout refund has been recorded"
+            );
+          }
+        }
+      }
+    }
+
+    const [reversed] = await tx
+      .update(payments)
+      .set({
+        status: "REVERSED",
+        reversedByUserId: ctx.userId,
+        reversedAt: new Date(),
+        reversalReason: reason.trim(),
+      })
+      .where(and(eq(payments.id, payment.id), eq(payments.status, "SUCCEEDED")))
+      .returning();
+
+    if (!reversed) {
+      throw new ConflictError("Payment status changed concurrently");
+    }
+
+    const allocs = await tx
+      .select()
+      .from(paymentAllocations)
+      .where(eq(paymentAllocations.paymentId, payment.id));
+
+    for (const alloc of allocs) {
+      const [inv] = await tx
+        .select()
+        .from(invoices)
+        .where(eq(invoices.id, alloc.invoiceId))
+        .limit(1);
+      if (inv) {
+        const nextPaid = Math.max(0, inv.paidPaise - alloc.amountPaise);
+        const nextStatus =
+          nextPaid === 0 ? "ISSUED" : nextPaid >= inv.totalPaise ? "PAID" : "PARTIAL";
+        await tx
+          .update(invoices)
+          .set({ paidPaise: nextPaid, status: nextStatus })
+          .where(eq(invoices.id, inv.id));
+      }
+    }
+
+    await tx.insert(ledgerEntries).values({
+      organizationId: payment.organizationId,
+      propertyId: payment.propertyId,
+      residentId: payment.residentId,
+      stayId: payment.stayId,
+      accountType:
+        payment.category === "SECURITY_DEPOSIT" ? "DEPOSIT_LIABILITY" : "RECEIVABLE",
+      direction: "DEBIT",
+      amountPaise: payment.amountPaise,
+      referenceType: "PAYMENT_REVERSAL",
+      referenceId: payment.id,
+      description: `Payment reversal ${payment.receiptNumber}: ${reason.trim()}`,
+      createdByUserId: ctx.userId,
+    });
+
+    if (payment.category === "SECURITY_DEPOSIT") {
+      await syncOpenCheckoutDepositFromLedger(
+        tx,
+        payment.organizationId,
+        payment.residentId
+      );
+    }
+
+    await writeAuditLog(tx, {
+      organizationId: payment.organizationId,
+      propertyId: payment.propertyId,
+      actorUserId: ctx.userId,
+      actorRole: ctx.activeRole,
+      action: "PAYMENT_REVERSED",
+      entityType: "Payment",
+      entityId: payment.id,
+      reason: reason.trim(),
+      beforeSafe: { status: "SUCCEEDED", amountPaise: payment.amountPaise },
+      afterSafe: { status: "REVERSED" },
+    });
+
+    return reversed;
   });
 }
 
@@ -915,6 +1523,50 @@ export async function getResidentLedgerSummary(
     outstandingBalancePaise: receivableDebitsPaise - receivableCreditsPaise,
     depositHeldPaise: depositCreditsPaise - depositDebitsPaise,
   };
+}
+
+async function syncOpenCheckoutDepositFromLedger(
+  tx: Parameters<Parameters<AppDatabase["transaction"]>[0]>[0],
+  organizationId: string,
+  residentId: string
+) {
+  const summary = await getResidentLedgerSummary(
+    tx as unknown as AppDatabase,
+    organizationId,
+    residentId
+  );
+  const nextDepositHeld = Math.max(0, summary.depositHeldPaise);
+  const openNotices = await tx
+    .select()
+    .from(checkoutNotices)
+    .where(
+      and(
+        eq(checkoutNotices.organizationId, organizationId),
+        eq(checkoutNotices.residentId, residentId),
+        ne(checkoutNotices.status, "COMPLETED")
+      )
+    );
+
+  for (const notice of openNotices) {
+    const [existingRefund] = await tx
+      .select({ id: refundTransactions.id })
+      .from(refundTransactions)
+      .where(eq(refundTransactions.checkoutNoticeId, notice.id))
+      .limit(1);
+    if (existingRefund) continue;
+
+    const nextRefundable = Math.max(
+      0,
+      nextDepositHeld - notice.approvedDeductionsPaise - notice.outstandingDuesPaise
+    );
+    await tx
+      .update(checkoutNotices)
+      .set({
+        depositHeldPaise: nextDepositHeld,
+        refundablePaise: nextRefundable,
+      })
+      .where(eq(checkoutNotices.id, notice.id));
+  }
 }
 
 export async function getFinancialReport(
@@ -1042,9 +1694,15 @@ export async function recordExpense(
     amountPaise: number;
     expenseDate: Date;
     description: string;
+    approvalRequestId?: string;
   }
 ) {
-  if (input.amountPaise <= 0) throw new AppError("Expense must be positive", 422);
+  if (input.amountPaise <= 0 || input.amountPaise > MAX_SINGLE_TRANSACTION_PAISE) {
+    throw new AppError(
+      "Expense amount must be positive and within single-transaction limits",
+      422
+    );
+  }
   const [property] = await dbClient
     .select()
     .from(properties)
@@ -1057,30 +1715,133 @@ export async function recordExpense(
     propertyId: property.id,
   });
 
-  const [expense] = await dbClient
-    .insert(expenses)
-    .values({
+  const threshold = property.makerCheckerThresholdPaise ?? 100_000;
+  if (input.amountPaise > threshold && !input.approvalRequestId) {
+    const [existingPending] = await dbClient
+      .select()
+      .from(approvalRequests)
+      .where(
+        and(
+          eq(approvalRequests.organizationId, property.organizationId),
+          eq(approvalRequests.propertyId, property.id),
+          eq(approvalRequests.requestType, "EXPENSE"),
+          eq(approvalRequests.targetEntityId, property.id),
+          eq(approvalRequests.amountPaise, input.amountPaise),
+          eq(approvalRequests.status, "PENDING"),
+          eq(approvalRequests.requestedByUserId, ctx.userId)
+        )
+      )
+      .limit(1);
+
+    if (existingPending) {
+      return {
+        pendingApproval: true as const,
+        approvalRequest: existingPending,
+        expense: null,
+      };
+    }
+
+    const [req] = await dbClient
+      .insert(approvalRequests)
+      .values({
+        organizationId: property.organizationId,
+        propertyId: property.id,
+        requestType: "EXPENSE",
+        targetEntityId: property.id,
+        amountPaise: input.amountPaise,
+        reason: `${input.category} (${input.vendorName}): ${input.description}`.slice(
+          0,
+          300
+        ),
+        status: "PENDING",
+        requestedByUserId: ctx.userId,
+      })
+      .returning();
+
+    await writeAuditLog(dbClient, {
       organizationId: property.organizationId,
       propertyId: property.id,
-      category: input.category,
-      vendorName: input.vendorName,
-      amountPaise: input.amountPaise,
-      expenseDate: input.expenseDate,
-      description: input.description,
-      recordedByUserId: ctx.userId,
-    })
-    .returning();
+      actorUserId: ctx.userId,
+      actorRole: ctx.activeRole,
+      action: "EXPENSE_APPROVAL_REQUESTED",
+      entityType: "ApprovalRequest",
+      entityId: req!.id,
+      afterSafe: {
+        category: input.category,
+        vendorName: input.vendorName,
+        amountPaise: input.amountPaise,
+      },
+    });
 
-  await writeAuditLog(dbClient, {
-    organizationId: property.organizationId,
-    propertyId: property.id,
-    actorUserId: ctx.userId,
-    actorRole: ctx.activeRole,
-    action: "EXPENSE_RECORDED",
-    entityType: "Expense",
-    entityId: expense!.id,
-    afterSafe: { category: input.category, amountPaise: input.amountPaise },
+    return {
+      pendingApproval: true as const,
+      approvalRequest: req!,
+      expense: null,
+    };
+  }
+
+  return dbClient.transaction(async (tx) => {
+    if (input.amountPaise > threshold) {
+      const [claimed] = await tx
+        .update(approvalRequests)
+        .set({ consumedAt: new Date(), consumedByUserId: ctx.userId })
+        .where(
+          and(
+            eq(approvalRequests.id, input.approvalRequestId!),
+            eq(approvalRequests.organizationId, property.organizationId),
+            eq(approvalRequests.propertyId, property.id),
+            eq(approvalRequests.requestType, "EXPENSE"),
+            eq(approvalRequests.targetEntityId, property.id),
+            eq(approvalRequests.amountPaise, input.amountPaise),
+            eq(approvalRequests.status, "APPROVED"),
+            isNull(approvalRequests.consumedAt)
+          )
+        )
+        .returning();
+
+      if (
+        !claimed ||
+        !claimed.reviewedByUserId ||
+        claimed.reviewedByUserId === claimed.requestedByUserId
+      ) {
+        throw new ForbiddenError(
+          "Valid, unused maker-checker approval matching this property and exact expense amount is required"
+        );
+      }
+    }
+
+    const [expense] = await tx
+      .insert(expenses)
+      .values({
+        organizationId: property.organizationId,
+        propertyId: property.id,
+        category: input.category,
+        vendorName: input.vendorName,
+        amountPaise: input.amountPaise,
+        expenseDate: input.expenseDate,
+        description: input.description,
+        recordedByUserId: ctx.userId,
+      })
+      .returning();
+
+    await writeAuditLog(tx, {
+      organizationId: property.organizationId,
+      propertyId: property.id,
+      actorUserId: ctx.userId,
+      actorRole: ctx.activeRole,
+      action: "EXPENSE_RECORDED",
+      entityType: "Expense",
+      entityId: expense!.id,
+      afterSafe: {
+        category: input.category,
+        amountPaise: input.amountPaise,
+        approvalRequestId: input.approvalRequestId ?? null,
+      },
+    });
+
+    return {
+      pendingApproval: false as const,
+      expense: expense!,
+    };
   });
-
-  return expense!;
 }

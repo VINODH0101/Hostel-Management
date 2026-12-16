@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input, Textarea } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { toErrorMessage } from "@/lib/http";
 
 function ReasonDialogBody({
   onOpenChange,
@@ -33,14 +34,18 @@ function ReasonDialogBody({
 }) {
   const [value, setValue] = React.useState(initialValue);
   const [busy, setBusy] = React.useState(false);
+  const [dialogError, setDialogError] = React.useState<string | null>(null);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (required && !value.trim()) return;
     setBusy(true);
+    setDialogError(null);
     try {
       await onConfirm(value.trim());
       onOpenChange(false);
+    } catch (err) {
+      setDialogError(toErrorMessage(err, "Unable to complete action"));
     } finally {
       setBusy(false);
     }
@@ -48,6 +53,11 @@ function ReasonDialogBody({
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
+      {dialogError && (
+        <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
+          {dialogError}
+        </p>
+      )}
       <div className="space-y-1.5">
         <Label htmlFor="reason-dialog-input">{label}</Label>
         {required ? (

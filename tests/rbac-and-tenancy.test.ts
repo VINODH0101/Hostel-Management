@@ -16,9 +16,11 @@ import {
   acceptStaffInvitation,
   archiveProperty,
   createPropertyWithHierarchy,
+  getStaffInvitationPreview,
   inviteStaffMember,
   registerOrganizationWithOwner,
   revokeStaffAccess,
+  revokeStaffInvitation,
   updateOrganizationSubscription,
 } from "@/lib/services/organization";
 import { createRoomWithBeds } from "@/lib/services/beds";
@@ -222,14 +224,26 @@ describe("Phase 1: Multi-tenancy, RBAC, session revocation & clinical isolation"
       emergencyContactPhone: "9123456781",
     });
 
+    const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
     const doc = await attachResidentDocument(db, {
       residentId: resident.id,
       docType: "COLLEGE_ID",
       originalFilename: "id.png",
       mimeType: "image/png",
-      buffer: Buffer.from("fake-png-bytes"),
+      buffer: validPng,
       actorCtx: ownerCtx,
     });
+
+    await expect(
+      attachResidentDocument(db, {
+        residentId: resident.id,
+        docType: "AADHAAR_MASKED",
+        originalFilename: "evil.png",
+        mimeType: "image/png",
+        buffer: Buffer.from("<html><script>alert(1)</script></html>"),
+        actorCtx: ownerCtx,
+      })
+    ).rejects.toThrow();
 
     const maintCtx = makeTestCtx(
       "00000000-0000-0000-0000-000000000099",
@@ -310,5 +324,56 @@ describe("Phase 1: Multi-tenancy, RBAC, session revocation & clinical isolation"
     expect(() =>
       requirePermission(ownerCtx, "export:read", { organizationId: org.org.id })
     ).not.toThrow();
+  });
+
+  it("supports minimal resident quick-invite (Name + Phone) and staff invite preview, refresh, and cancel", async () => {
+    const org = await registerOrganizationWithOwner(db, {
+      orgName: "Express PG",
+      contactEmail: "owner@expresspg.in",
+      contactPhone: "9876543210",
+      ownerName: "Express Owner",
+      password: "Password@123",
+      propertyName: "Main Wing",
+      propertyCode: "EXP1",
+      mode: "PG",
+      city: "Jaipur",
+      state: "Rajasthan",
+      addressLine: "MI Road",
+    });
+    const ownerCtx = makeTestCtx(org.owner.id, "HOSTEL_OWNER", org.org.id);
+
+    // Quick-invite resident with only fullName and phone (emergency contact optional)
+    const invitedRes = await createOrResumeResidentOnboarding(db, ownerCtx, {
+      propertyId: org.property.id,
+      fullName: "Devansh Joshi",
+      phone: "9812345678",
+    });
+    expect(invitedRes.resident.emergencyContactName).toBe("");
+    expect(invitedRes.resident.onboardingStatus).toBe("INVITED");
+
+    // Create & refresh staff invite without duplicate pending rows
+    const inv1 = await inviteStaffMember(db, ownerCtx, {
+      email: "frontdesk@expresspg.in",
+      fullName: "Riya Sen",
+      role: "WARDEN",
+      propertyId: org.property.id,
+    });
+    const inv2 = await inviteStaffMember(db, ownerCtx, {
+      email: "frontdesk@expresspg.in",
+      fullName: "Riya Sen-Patel",
+      role: "HOSTEL_ADMIN",
+      propertyId: org.property.id,
+    });
+    expect(inv2.id).toBe(inv1.id);
+    expect(inv2.token).not.toBe(inv1.token);
+
+    const preview = await getStaffInvitationPreview(db, inv2.token);
+    expect(preview.fullName).toBe("Riya Sen-Patel");
+    expect(preview.organizationName).toBe("Express PG");
+    expect(preview.propertyName).toBe("Main Wing");
+    expect(preview.roleLabel).toBe("Hostel Administrator");
+
+    await revokeStaffInvitation(db, ownerCtx, inv2.id);
+    await expect(getStaffInvitationPreview(db, inv2.token)).rejects.toThrow();
   });
 });

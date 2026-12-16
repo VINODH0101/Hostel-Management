@@ -3,6 +3,7 @@
 import * as React from "react";
 import {
   BedDouble,
+  Check,
   CreditCard,
   FileText,
   QrCode,
@@ -10,6 +11,11 @@ import {
   Wrench,
 } from "lucide-react";
 import { GatePassQr } from "@/components/gate-pass-qr";
+import { UpiCheckoutDialog } from "@/components/upi-checkout-dialog";
+import {
+  ActionFeedback,
+  type FeedbackState,
+} from "@/components/ui/action-feedback";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,6 +28,10 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  PaginationControls,
+  usePagination,
+} from "@/components/ui/pagination-controls";
 import { ReasonDialog } from "@/components/ui/reason-dialog";
 import { Select } from "@/components/ui/select";
 import { CardGridSkeleton } from "@/components/ui/skeleton";
@@ -29,7 +39,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { formatDateIN, formatDateTimeIN } from "@/lib/date";
+import { formatApiErrorMessage, readJsonSafe, toErrorMessage } from "@/lib/http";
 import { formatINR, rupeesToPaise } from "@/lib/money";
+import type {
+  GatewayCheckoutSession,
+  PaymentGatewayCapabilities,
+} from "@/lib/payments/gateway";
 import { formatStatusLabel } from "@/lib/utils";
 
 export default function ResidentPortalPage() {
@@ -63,6 +78,7 @@ export default function ResidentPortalPage() {
     checkouts: Array<{ id: string; status: string; depositHeldPaise: number; refundablePaise: number }>;
     deductions: Array<{ id: string; category: string; description: string; amountPaise: number; status: string }>;
     announcements: Array<{ id: string; title: string; body: string; publishedAt: string }>;
+    gatewayCapabilities?: PaymentGatewayCapabilities;
   } | null>(null);
 
   const [payAmount, setPayAmount] = React.useState("4500");
@@ -78,31 +94,57 @@ export default function ResidentPortalPage() {
     reason: "",
     hours: 24,
   });
-  const [message, setMessage] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const [payFeedback, setPayFeedback] = React.useState<FeedbackState>(null);
+  const [upiModalError, setUpiModalError] = React.useState<string | null>(null);
+  const [ticketFeedback, setTicketFeedback] = React.useState<FeedbackState>(null);
+  const [leaveFeedback, setLeaveFeedback] = React.useState<FeedbackState>(null);
+  const [checkoutFeedback, setCheckoutFeedback] =
+    React.useState<FeedbackState>(null);
   const [busy, setBusy] = React.useState(false);
+  const [acknowledgingId, setAcknowledgingId] = React.useState<string | null>(null);
+  const [checkoutSession, setCheckoutSession] =
+    React.useState<GatewayCheckoutSession | null>(null);
+  const [checkoutOpen, setCheckoutOpen] = React.useState(false);
+
+  const applyPortalPayload = React.useCallback((json: NonNullable<typeof data>) => {
+    setData(json);
+    const outstanding = json.ledger?.outstandingBalancePaise ?? 0;
+    setPayAmount(outstanding > 0 ? String(Math.round(outstanding / 100)) : "0");
+  }, []);
 
   const load = React.useCallback(async () => {
-    const res = await fetch("/api/portal");
-    if (res.ok) {
-      setData(await res.json());
+    try {
+      const res = await fetch("/api/portal");
+      const json = await readJsonSafe<NonNullable<typeof data>>(res);
+      if (res.ok && json) {
+        applyPortalPayload(json);
+      }
+    } catch {
+      // Background refresh keeps prior state rather than crashing the view
     }
-  }, []);
+  }, [applyPortalPayload]);
 
   React.useEffect(() => {
     let active = true;
-    fetch("/api/portal").then(async (res) => {
-      if (active && res.ok) setData(await res.json());
-    });
+    fetch("/api/portal")
+      .then(async (res) => {
+        const json = await readJsonSafe<NonNullable<typeof data>>(res);
+        if (active && res.ok && json) applyPortalPayload(json);
+      })
+      .catch(() => {
+        if (active) setError("Unable to load resident portal right now.");
+      });
     return () => {
       active = false;
     };
-  }, []);
+  }, [applyPortalPayload]);
 
-  async function payOnlineDemo() {
+  async function startUpiCheckout() {
     if (!data) return;
     setBusy(true);
-    setError(null);
+    setPayFeedback(null);
+    setUpiModalError(null);
     try {
       const amountPaise = rupeesToPaise(payAmount);
       const orderRes = await fetch("/api/payments", {
@@ -117,23 +159,117 @@ export default function ResidentPortalPage() {
           idempotencyKey: `portal-upi-${Date.now()}`,
         }),
       });
-      const orderJson = await orderRes.json();
-      if (!orderRes.ok) throw new Error(orderJson.error?.message ?? "Order failed");
+      const orderJson = await readJsonSafe<{
+        gatewayCheckout?: GatewayCheckoutSession;
+      }>(orderRes);
+      if (!orderRes.ok) {
+        const msg = formatApiErrorMessage(orderJson, "Order failed");
+        setPayFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Could not start UPI checkout", description: msg });
+        return;
+      }
 
-      // Simulate gateway confirmation callback via signed HMAC webhook
-      await fetch("/api/payments/sandbox-confirm", {
+      setCheckoutSession(orderJson?.gatewayCheckout ?? null);
+      setCheckoutOpen(true);
+    } catch (e) {
+      const msg = toErrorMessage(e, "Payment error");
+      setPayFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Payment error", description: msg });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSandboxWebhookResult(
+    event: "payment.captured" | "payment.failed"
+  ) {
+    if (!checkoutSession) return;
+    setBusy(true);
+    setUpiModalError(null);
+    try {
+      const res = await fetch("/api/payments/sandbox-confirm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          event: "payment.captured",
-          gatewayOrderId: orderJson.payment.gatewayOrderId,
+          event,
+          gatewayOrderId: checkoutSession.gatewayOrderId,
           gatewayPaymentId: `pay_upi_${Date.now()}`,
         }),
       });
-      setMessage("Online UPI payment verified via signed webhook! Receipt ready.");
+      const json = await readJsonSafe<{
+        whatsappReceipt?: { deliveredVia?: string } | null;
+      }>(res);
+      if (!res.ok) {
+        setUpiModalError(formatApiErrorMessage(json, "Could not confirm payment"));
+        return;
+      }
+      setCheckoutOpen(false);
+      setCheckoutSession(null);
+      setUpiModalError(null);
+      const waConfirmed = json?.whatsappReceipt?.deliveredVia === "WHATSAPP";
+      const text =
+        event === "payment.captured"
+          ? waConfirmed
+            ? "Payment confirmed! Your digital receipt is ready and sent on WhatsApp."
+            : "Payment confirmed! Your digital receipt is ready."
+          : "Test payment declined — no balance changes were made.";
+      setPayFeedback({
+        type: event === "payment.captured" ? "success" : "info",
+        text,
+      });
+      toast({
+        variant: event === "payment.captured" ? "success" : "info",
+        title:
+          event === "payment.captured"
+            ? "UPI payment confirmed"
+            : "Test payment declined",
+        description: text,
+      });
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Payment error");
+      setUpiModalError(e instanceof Error ? e.message : "Payment confirmation error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitCheckoutUtr(utr: string) {
+    if (!data || !checkoutSession) return;
+    setBusy(true);
+    setUpiModalError(null);
+    try {
+      const res = await fetch("/api/payments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "OFFLINE_OR_PROOF",
+          residentId: data.resident.id,
+          stayId: data.stays[0]?.stayId,
+          amountPaise: checkoutSession.amountPaise,
+          method: "UPI",
+          utrReference: utr,
+          asProofPending: true,
+          idempotencyKey: `portal-upi-utr-${Date.now()}`,
+        }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        setUpiModalError(formatApiErrorMessage(json, "UTR submission failed"));
+        return;
+      }
+      setCheckoutOpen(false);
+      setCheckoutSession(null);
+      setUpiModalError(null);
+      const okText = "UPI reference submitted for accountant verification.";
+      setPayFeedback({ type: "success", text: okText });
+      toast({
+        variant: "success",
+        title: "UPI reference submitted",
+        description: "Queued for accountant verification.",
+      });
+      await load();
+    } catch (e) {
+      setUpiModalError(toErrorMessage(e, "Payment error"));
     } finally {
       setBusy(false);
     }
@@ -143,7 +279,7 @@ export default function ResidentPortalPage() {
     e.preventDefault();
     if (!data) return;
     setBusy(true);
-    setError(null);
+    setPayFeedback(null);
     try {
       const res = await fetch("/api/payments", {
         method: "POST",
@@ -159,13 +295,22 @@ export default function ResidentPortalPage() {
           idempotencyKey: `portal-utr-${Date.now()}`,
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message ?? "Submission failed");
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Submission failed");
+        setPayFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Submission failed", description: msg });
+        return;
+      }
       setUtrRef("");
-      setMessage("Payment proof submitted for accountant review.");
+      const okMsg = "Payment proof submitted for accountant review.";
+      setPayFeedback({ type: "success", text: okMsg });
+      toast({ variant: "success", title: "Payment proof submitted" });
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Error");
+      const msg = toErrorMessage(e, "Could not submit payment proof");
+      setPayFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Submission failed", description: msg });
     } finally {
       setBusy(false);
     }
@@ -175,7 +320,7 @@ export default function ResidentPortalPage() {
     e.preventDefault();
     if (!data) return;
     setBusy(true);
-    setError(null);
+    setTicketFeedback(null);
     try {
       const res = await fetch("/api/tickets", {
         method: "POST",
@@ -186,10 +331,21 @@ export default function ResidentPortalPage() {
           ...ticketForm,
         }),
       });
-      if (!res.ok) throw new Error("Failed to raise complaint");
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Failed to raise complaint");
+        setTicketFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Could not submit complaint", description: msg });
+        return;
+      }
       setTicketForm({ category: "ELECTRICAL", priority: "MEDIUM", title: "", description: "" });
-      setMessage("Maintenance ticket submitted.");
+      setTicketFeedback({ type: "success", text: "Maintenance ticket submitted." });
+      toast({ variant: "success", title: "Maintenance ticket submitted" });
       await load();
+    } catch (err) {
+      const msg = toErrorMessage(err, "Failed to raise complaint");
+      setTicketFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Could not submit complaint", description: msg });
     } finally {
       setBusy(false);
     }
@@ -199,7 +355,7 @@ export default function ResidentPortalPage() {
     e.preventDefault();
     if (!data) return;
     setBusy(true);
-    setError(null);
+    setLeaveFeedback(null);
     try {
       const now = Date.now();
       const res = await fetch("/api/leave-passes", {
@@ -213,15 +369,59 @@ export default function ResidentPortalPage() {
           expectedReturnAt: new Date(now + (leaveForm.hours + 1) * 3600 * 1000).toISOString(),
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message ?? "Leave request failed");
+      const json = await readJsonSafe<{ leavePass?: { passCode?: string } }>(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Leave request failed");
+        setLeaveFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Leave request failed", description: msg });
+        return;
+      }
       setLeaveForm({ destination: "", reason: "", hours: 24 });
-      setMessage(`Leave request submitted (${json.leavePass.passCode}).`);
+      const okMsg = `Leave request submitted (${json?.leavePass?.passCode ?? "Queued"}).`;
+      setLeaveFeedback({ type: "success", text: okMsg });
+      toast({ variant: "success", title: "Leave request submitted", description: okMsg });
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Error");
+      const msg = toErrorMessage(e, "Leave request failed");
+      setLeaveFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Leave request failed", description: msg });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function acknowledgeDeduction(deductionId: string) {
+    setCheckoutFeedback(null);
+    setAcknowledgingId(deductionId);
+    try {
+      const res = await fetch(`/api/deductions/${deductionId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "ACKNOWLEDGE" }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Could not acknowledge deduction");
+        setCheckoutFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Acknowledgement failed", description: msg });
+        return;
+      }
+      setCheckoutFeedback({
+        type: "success",
+        text: "Deduction acknowledged and reflected in your final refund calculation.",
+      });
+      toast({
+        variant: "success",
+        title: "Deduction acknowledged",
+        description: "Approved deduction is now reflected in your final refund calculation.",
+      });
+      await load();
+    } catch (err) {
+      const msg = toErrorMessage(err, "Could not acknowledge deduction");
+      setCheckoutFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Acknowledgement failed", description: msg });
+    } finally {
+      setAcknowledgingId(null);
     }
   }
 
@@ -230,18 +430,33 @@ export default function ResidentPortalPage() {
       setDisputeDeductionId(deductionId);
       return;
     }
-    const res = await fetch(`/api/deductions/${deductionId}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "DISPUTE", reason }),
-    });
-    if (res.ok) {
+    setCheckoutFeedback(null);
+    try {
+      const res = await fetch(`/api/deductions/${deductionId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "DISPUTE", reason }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Could not submit dispute");
+        setCheckoutFeedback({ type: "error", text: msg });
+        throw new Error(msg);
+      }
+      setCheckoutFeedback({
+        type: "info",
+        text: "Dispute recorded. Settlement cannot finalize silently until reviewed.",
+      });
       toast({
         variant: "info",
         title: "Dispute recorded",
         description: "Settlement cannot finalize silently until reviewed.",
       });
       await load();
+    } catch (err) {
+      const msg = toErrorMessage(err, "Could not submit dispute");
+      setCheckoutFeedback({ type: "error", text: msg });
+      throw err instanceof Error ? err : new Error(msg);
     }
   }
 
@@ -249,7 +464,7 @@ export default function ResidentPortalPage() {
     e.preventDefault();
     if (!data?.stays[0] || !noticeReason.trim()) return;
     setBusy(true);
-    setError(null);
+    setCheckoutFeedback(null);
     try {
       const res = await fetch("/api/checkouts", {
         method: "POST",
@@ -259,9 +474,18 @@ export default function ResidentPortalPage() {
           reason: noticeReason.trim(),
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message ?? "Failed to submit notice");
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Failed to submit notice");
+        setCheckoutFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Could not submit notice", description: msg });
+        return;
+      }
       setNoticeReason("");
+      setCheckoutFeedback({
+        type: "success",
+        text: "Checkout notice submitted. Original notice timestamp has been preserved.",
+      });
       toast({
         variant: "success",
         title: "Checkout notice submitted",
@@ -269,11 +493,19 @@ export default function ResidentPortalPage() {
       });
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Error");
+      const msg = toErrorMessage(e, "Failed to submit notice");
+      setCheckoutFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Could not submit notice", description: msg });
     } finally {
       setBusy(false);
     }
   }
+
+  const invoicesPager = usePagination(data?.invoices ?? [], 5);
+  const paymentsPager = usePagination(data?.payments ?? [], 5);
+  const ledgerPager = usePagination(data?.ledger.entries ?? [], 8);
+  const ticketsPager = usePagination(data?.tickets ?? [], 6);
+  const passesPager = usePagination(data?.leavePasses ?? [], 5);
 
   if (!data) {
     return (
@@ -313,7 +545,6 @@ export default function ResidentPortalPage() {
       </div>
 
       {error && <Alert variant="destructive">{error}</Alert>}
-      {message && <Alert variant="success">{message}</Alert>}
 
       <div className="grid sm:grid-cols-3 gap-4">
         <Card>
@@ -375,28 +606,57 @@ export default function ResidentPortalPage() {
         <TabsContent value="payments" className="space-y-4">
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Pay Dues Online or Upload Payment Proof</CardTitle>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-base">
+                  Pay Dues Online or Upload Payment Proof
+                </CardTitle>
+                {data.gatewayCapabilities && (
+                  <Badge
+                    variant={
+                      data.gatewayCapabilities.simulationAllowed ? "reserved" : "vacant"
+                    }
+                  >
+                    {data.gatewayCapabilities.modeLabel}
+                  </Badge>
+                )}
+              </div>
               <CardDescription>
-                UPI payments confirm automatically. Uploaded payment proofs are reviewed by an accountant.
+                Scan the UPI QR code to pay online immediately, or enter a UPI / bank
+                payment reference for verification.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
-              <div className="flex flex-wrap gap-3 items-end">
-                <div className="space-y-1">
-                  <Label>Amount (INR)</Label>
-                  <Input
-                    className="w-40"
-                    value={payAmount}
-                    onChange={(e) => setPayAmount(e.target.value)}
-                  />
+              <ActionFeedback
+                feedback={payFeedback}
+                onDismiss={() => setPayFeedback(null)}
+              />
+              {data.ledger.outstandingBalancePaise <= 0 ? (
+                <Alert variant="success">
+                  All dues clear — you have no outstanding balance right now.
+                </Alert>
+              ) : (
+                <div className="flex flex-wrap gap-3 items-end">
+                  <div className="space-y-1.5">
+                    <Label>Amount (INR)</Label>
+                    <Input
+                      className="w-full sm:w-40"
+                      value={payAmount}
+                      onChange={(e) => setPayAmount(e.target.value)}
+                    />
+                  </div>
+                  <Button
+                    onClick={startUpiCheckout}
+                    isLoading={busy}
+                    disabled={rupeesToPaise(payAmount) <= 0}
+                  >
+                    <QrCode className="h-4 w-4" />
+                    Pay via UPI
+                  </Button>
                 </div>
-                <Button onClick={payOnlineDemo} isLoading={busy}>
-                  Pay via UPI (Demo Mode)
-                </Button>
-              </div>
+              )}
 
-              <form onSubmit={submitUtrProof} className="flex flex-wrap gap-2 items-end pt-2 border-t">
-                <div className="space-y-1">
+              <form onSubmit={submitUtrProof} className="flex flex-wrap gap-3 items-end pt-3 border-t">
+                <div className="space-y-1.5">
                   <Label>Bank / UPI Reference Number</Label>
                   <Input
                     required
@@ -417,33 +677,74 @@ export default function ResidentPortalPage() {
               <CardHeader>
                 <CardTitle className="text-base">Invoices & Receipts</CardTitle>
               </CardHeader>
-              <CardContent className="space-y-2 text-xs">
-                {data.invoices.map((inv) => (
-                  <div key={inv.id} className="flex justify-between items-center rounded border p-2.5">
-                    <div>
-                      <span className="font-mono font-semibold">{inv.invoiceNumber}</span>
-                      <p className="text-muted-foreground">
-                        {inv.cycleKey} · {formatINR(inv.totalPaise)} ({formatStatusLabel(inv.status)})
-                      </p>
-                    </div>
-                    <a href={`/api/invoices/${inv.id}/pdf`} className="text-primary underline">
-                      Invoice PDF
-                    </a>
-                  </div>
-                ))}
-                {data.payments.map((p) => (
-                  <div key={p.id} className="flex justify-between items-center rounded border p-2.5">
-                    <div>
-                      <span className="font-mono font-semibold">{p.receiptNumber}</span>
-                      <p className="text-muted-foreground">
-                        {formatINR(p.amountPaise)} · {formatStatusLabel(p.status)}
-                      </p>
-                    </div>
-                    <a href={`/api/payments/${p.id}/receipt`} className="text-primary underline">
-                      Receipt PDF
-                    </a>
-                  </div>
-                ))}
+              <CardContent className="space-y-3 text-xs">
+                {data.invoices.length === 0 && data.payments.length === 0 ? (
+                  <p className="text-muted-foreground">No invoices or payment receipts yet.</p>
+                ) : (
+                  <>
+                    {data.invoices.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="font-semibold text-muted-foreground uppercase tracking-wide text-[11px]">
+                          Invoices
+                        </p>
+                        {invoicesPager.pagedItems.map((inv) => (
+                          <div key={inv.id} className="flex justify-between items-center rounded border p-2.5">
+                            <div>
+                              <span className="font-mono font-semibold">{inv.invoiceNumber}</span>
+                              <p className="text-muted-foreground">
+                                {inv.cycleKey} · {formatINR(inv.totalPaise)} ({formatStatusLabel(inv.status)})
+                              </p>
+                            </div>
+                            <a href={`/api/invoices/${inv.id}/pdf`} className="text-primary underline">
+                              Invoice PDF
+                            </a>
+                          </div>
+                        ))}
+                        <PaginationControls
+                          page={invoicesPager.page}
+                          totalPages={invoicesPager.totalPages}
+                          totalItems={invoicesPager.totalItems}
+                          pageSize={invoicesPager.pageSize}
+                          onPageChange={invoicesPager.setPage}
+                          onPageSizeChange={invoicesPager.setPageSize}
+                          pageSizeOptions={[5, 10, 20]}
+                          itemLabel="invoices"
+                        />
+                      </div>
+                    )}
+
+                    {data.payments.length > 0 && (
+                      <div className="space-y-2 pt-2 border-t">
+                        <p className="font-semibold text-muted-foreground uppercase tracking-wide text-[11px]">
+                          Payment Receipts
+                        </p>
+                        {paymentsPager.pagedItems.map((p) => (
+                          <div key={p.id} className="flex justify-between items-center rounded border p-2.5">
+                            <div>
+                              <span className="font-mono font-semibold">{p.receiptNumber}</span>
+                              <p className="text-muted-foreground">
+                                {formatINR(p.amountPaise)} · {formatStatusLabel(p.status)}
+                              </p>
+                            </div>
+                            <a href={`/api/payments/${p.id}/receipt`} className="text-primary underline">
+                              Receipt PDF
+                            </a>
+                          </div>
+                        ))}
+                        <PaginationControls
+                          page={paymentsPager.page}
+                          totalPages={paymentsPager.totalPages}
+                          totalItems={paymentsPager.totalItems}
+                          pageSize={paymentsPager.pageSize}
+                          onPageChange={paymentsPager.setPage}
+                          onPageSizeChange={paymentsPager.setPageSize}
+                          pageSizeOptions={[5, 10, 20]}
+                          itemLabel="receipts"
+                        />
+                      </div>
+                    )}
+                  </>
+                )}
               </CardContent>
             </Card>
 
@@ -452,7 +753,7 @@ export default function ResidentPortalPage() {
                 <CardTitle className="text-base">My Account Activity</CardTitle>
               </CardHeader>
               <CardContent className="space-y-2 text-xs">
-                {data.ledger.entries.map((e) => (
+                {ledgerPager.pagedItems.map((e) => (
                   <div key={e.id} className="flex justify-between rounded border p-2">
                     <span>{e.description}</span>
                     <span className="font-semibold">
@@ -461,6 +762,16 @@ export default function ResidentPortalPage() {
                     </span>
                   </div>
                 ))}
+                <PaginationControls
+                  page={ledgerPager.page}
+                  totalPages={ledgerPager.totalPages}
+                  totalItems={ledgerPager.totalItems}
+                  pageSize={ledgerPager.pageSize}
+                  onPageChange={ledgerPager.setPage}
+                  onPageSizeChange={ledgerPager.setPageSize}
+                  pageSizeOptions={[5, 8, 15, 25]}
+                  itemLabel="entries"
+                />
               </CardContent>
             </Card>
           </div>
@@ -473,9 +784,13 @@ export default function ResidentPortalPage() {
                 <Wrench className="h-4 w-4 text-primary" /> Submit Maintenance Complaint
               </CardTitle>
             </CardHeader>
-            <CardContent>
-              <form onSubmit={raiseComplaint} className="space-y-3">
-                <div className="grid sm:grid-cols-3 gap-3">
+            <CardContent className="space-y-4">
+              <ActionFeedback
+                feedback={ticketFeedback}
+                onDismiss={() => setTicketFeedback(null)}
+              />
+              <form onSubmit={raiseComplaint} className="space-y-4">
+                <div className="grid sm:grid-cols-3 gap-4">
                   <Select
                     value={ticketForm.category}
                     onChange={(e) => setTicketForm({ ...ticketForm, category: e.target.value })}
@@ -496,13 +811,15 @@ export default function ResidentPortalPage() {
                   </Select>
                   <Input
                     required
-                    placeholder="Issue summary"
+                    minLength={2}
+                    placeholder="Issue summary (min 2 characters)"
                     value={ticketForm.title}
                     onChange={(e) => setTicketForm({ ...ticketForm, title: e.target.value })}
                   />
                 </div>
                 <Textarea
                   required
+                  minLength={2}
                   rows={2}
                   placeholder="Describe the repair needed..."
                   value={ticketForm.description}
@@ -515,7 +832,7 @@ export default function ResidentPortalPage() {
             </CardContent>
           </Card>
 
-          {data.tickets.map((t) => (
+          {ticketsPager.pagedItems.map((t) => (
             <div key={t.id} className="rounded-lg border p-3 flex justify-between text-xs bg-card">
               <span>
                 <strong>{t.ticketCode}</strong> · {t.title}
@@ -523,6 +840,16 @@ export default function ResidentPortalPage() {
               <Badge variant="outline">{formatStatusLabel(t.status)}</Badge>
             </div>
           ))}
+          <PaginationControls
+            page={ticketsPager.page}
+            totalPages={ticketsPager.totalPages}
+            totalItems={ticketsPager.totalItems}
+            pageSize={ticketsPager.pageSize}
+            onPageChange={ticketsPager.setPage}
+            onPageSizeChange={ticketsPager.setPageSize}
+            pageSizeOptions={[5, 6, 12, 24]}
+            itemLabel="complaints"
+          />
         </TabsContent>
 
         <TabsContent value="leave" className="space-y-4">
@@ -532,8 +859,12 @@ export default function ResidentPortalPage() {
                 <QrCode className="h-4 w-4 text-primary" /> Apply for Leave / Out-Pass
               </CardTitle>
             </CardHeader>
-            <CardContent>
-              <form onSubmit={requestLeave} className="grid sm:grid-cols-4 gap-3 items-end">
+            <CardContent className="space-y-4">
+              <ActionFeedback
+                feedback={leaveFeedback}
+                onDismiss={() => setLeaveFeedback(null)}
+              />
+              <form onSubmit={requestLeave} className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
                 <Input
                   required
                   placeholder="Destination"
@@ -564,12 +895,12 @@ export default function ResidentPortalPage() {
             </CardContent>
           </Card>
 
-          {data.leavePasses.map((lp) => (
+          {passesPager.pagedItems.map((lp) => (
             <div
               key={lp.id}
               className="rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs bg-card"
             >
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <p className="font-semibold text-sm">
                   <span className="font-mono">{lp.passCode}</span> · {lp.destination}
                 </p>
@@ -585,9 +916,23 @@ export default function ResidentPortalPage() {
               )}
             </div>
           ))}
+          <PaginationControls
+            page={passesPager.page}
+            totalPages={passesPager.totalPages}
+            totalItems={passesPager.totalItems}
+            pageSize={passesPager.pageSize}
+            onPageChange={passesPager.setPage}
+            onPageSizeChange={passesPager.setPageSize}
+            pageSizeOptions={[5, 10, 20]}
+            itemLabel="leave passes"
+          />
         </TabsContent>
 
         <TabsContent value="checkout" className="space-y-4">
+          <ActionFeedback
+            feedback={checkoutFeedback}
+            onDismiss={() => setCheckoutFeedback(null)}
+          />
           {activeStay && data.checkouts.length === 0 && (
             <Card>
               <CardHeader>
@@ -637,13 +982,23 @@ export default function ResidentPortalPage() {
                       [{formatStatusLabel(d.category)}] {d.description} — {formatINR(d.amountPaise)} ({formatStatusLabel(d.status)})
                     </span>
                     {d.status === "PROPOSED" && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => void disputeDeduction(d.id)}
-                      >
-                        <ShieldAlert className="h-3.5 w-3.5" /> Dispute Deduction
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          isLoading={acknowledgingId === d.id}
+                          disabled={Boolean(acknowledgingId)}
+                          onClick={() => void acknowledgeDeduction(d.id)}
+                        >
+                          <Check className="h-3.5 w-3.5" /> Acknowledge
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void disputeDeduction(d.id)}
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" /> Dispute Deduction
+                        </Button>
+                      </div>
                     )}
                   </div>
                 ))}
@@ -692,6 +1047,23 @@ export default function ResidentPortalPage() {
         onConfirm={async (reason) => {
           if (disputeDeductionId) await disputeDeduction(disputeDeductionId, reason);
         }}
+      />
+
+      <UpiCheckoutDialog
+        open={checkoutOpen}
+        onOpenChange={(open) => {
+          setCheckoutOpen(open);
+          if (!open) {
+            setCheckoutSession(null);
+            setUpiModalError(null);
+          }
+        }}
+        session={checkoutSession}
+        busy={busy}
+        error={upiModalError}
+        onConfirmSandbox={() => handleSandboxWebhookResult("payment.captured")}
+        onFailSandbox={() => handleSandboxWebhookResult("payment.failed")}
+        onSubmitUtrProof={submitCheckoutUtr}
       />
     </div>
   );

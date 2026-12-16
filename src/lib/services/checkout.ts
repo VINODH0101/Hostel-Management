@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, ne } from "drizzle-orm";
 import type { AppDatabase } from "@/db";
 import {
   approvalRequests,
@@ -17,6 +17,7 @@ import { writeAuditLog } from "@/lib/audit";
 import { requirePermission, type AuthContext } from "@/lib/auth/session";
 import { addDays } from "@/lib/date";
 import { AppError, ConflictError, ForbiddenError, NotFoundError } from "@/lib/errors";
+import { formatINR } from "@/lib/money";
 import { generateReferenceCode } from "@/lib/utils";
 import { getResidentLedgerSummary } from "./finance";
 
@@ -36,14 +37,15 @@ async function recomputeCheckoutNumbers(
     .from(depositDeductions)
     .where(eq(depositDeductions.checkoutNoticeId, notice.id));
 
-  const approvedOrProposedDeductions = deductions
-    .filter((d) => d.status === "APPROVED" || d.status === "PROPOSED")
+  const approvedDeductions = deductions
+    .filter((d) => d.status === "APPROVED")
     .reduce((sum, d) => sum + d.amountPaise, 0);
 
   const hasDisputed = deductions.some((d) => d.status === "DISPUTED");
+  const hasProposed = deductions.some((d) => d.status === "PROPOSED");
   const refundablePaise = Math.max(
     0,
-    notice.depositHeldPaise - approvedOrProposedDeductions - notice.outstandingDuesPaise
+    notice.depositHeldPaise - approvedDeductions - notice.outstandingDuesPaise
   );
 
   const nextStatus = hasDisputed
@@ -55,14 +57,14 @@ async function recomputeCheckoutNumbers(
   const [updated] = await dbClient
     .update(checkoutNotices)
     .set({
-      approvedDeductionsPaise: approvedOrProposedDeductions,
+      approvedDeductionsPaise: approvedDeductions,
       refundablePaise,
       status: nextStatus,
     })
     .where(eq(checkoutNotices.id, notice.id))
     .returning();
 
-  return { notice: updated!, deductions, hasDisputed };
+  return { notice: updated!, deductions, hasDisputed, hasProposed };
 }
 
 export async function submitCheckoutNotice(
@@ -100,6 +102,22 @@ export async function submitCheckoutNotice(
     });
   }
 
+  const [existingOpenNotice] = await dbClient
+    .select({ id: checkoutNotices.id })
+    .from(checkoutNotices)
+    .where(
+      and(
+        eq(checkoutNotices.stayId, stay.id),
+        ne(checkoutNotices.status, "COMPLETED")
+      )
+    )
+    .limit(1);
+  if (existingOpenNotice) {
+    throw new ConflictError(
+      "A move-out checkout notice is already open for this resident's stay"
+    );
+  }
+
   const [property] = await dbClient
     .select()
     .from(properties)
@@ -120,10 +138,12 @@ export async function submitCheckoutNotice(
     stay.residentId
   );
 
-  const depositHeldPaise =
-    ledgerSummary.depositHeldPaise > 0
-      ? ledgerSummary.depositHeldPaise
-      : stay.depositPaise;
+  const hasDepositLedger = ledgerSummary.entries.some(
+    (e) => e.accountType === "DEPOSIT_LIABILITY"
+  );
+  const depositHeldPaise = hasDepositLedger
+    ? Math.max(0, ledgerSummary.depositHeldPaise)
+    : stay.depositPaise;
   const outstandingDuesPaise = Math.max(0, ledgerSummary.outstandingBalancePaise);
   const refundablePaise = Math.max(0, depositHeldPaise - outstandingDuesPaise);
 
@@ -257,6 +277,23 @@ export async function addDepositDeduction(
     throw new ConflictError("Cannot add deductions after settlement is completed");
   }
 
+  const existingDeductions = await dbClient
+    .select()
+    .from(depositDeductions)
+    .where(eq(depositDeductions.checkoutNoticeId, notice.id));
+
+  const existingNonWaivedSum = existingDeductions
+    .filter((d) => d.status !== "WAIVED")
+    .reduce((sum, d) => sum + d.amountPaise, 0);
+
+  if (existingNonWaivedSum + input.amountPaise > notice.depositHeldPaise) {
+    throw new AppError(
+      `Total deductions (${formatINR(existingNonWaivedSum + input.amountPaise)}) cannot exceed security deposit held (${formatINR(notice.depositHeldPaise)})`,
+      422,
+      "DEDUCTION_EXCEEDS_DEPOSIT"
+    );
+  }
+
   const [deduction] = await dbClient
     .insert(depositDeductions)
     .values({
@@ -376,6 +413,23 @@ export async function resolveDeductionDispute(
     propertyId: notice.propertyId,
   });
 
+  if (decision === "APPROVED" && revisedAmountPaise !== undefined) {
+    const existingDeductions = await dbClient
+      .select()
+      .from(depositDeductions)
+      .where(eq(depositDeductions.checkoutNoticeId, notice.id));
+    const otherNonWaivedSum = existingDeductions
+      .filter((d) => d.id !== deduction.id && d.status !== "WAIVED")
+      .reduce((sum, d) => sum + d.amountPaise, 0);
+    if (otherNonWaivedSum + revisedAmountPaise > notice.depositHeldPaise) {
+      throw new AppError(
+        `Revised total deductions (${formatINR(otherNonWaivedSum + revisedAmountPaise)}) cannot exceed security deposit held (${formatINR(notice.depositHeldPaise)})`,
+        422,
+        "DEDUCTION_EXCEEDS_DEPOSIT"
+      );
+    }
+  }
+
   await dbClient
     .update(depositDeductions)
     .set({
@@ -401,6 +455,73 @@ export async function resolveDeductionDispute(
     entityType: "DepositDeduction",
     entityId: deduction.id,
     reason: resolutionNotes,
+  });
+
+  return recomputed.notice;
+}
+
+export async function acknowledgeDepositDeduction(
+  dbClient: AppDatabase,
+  ctx: AuthContext,
+  deductionId: string
+) {
+  const [deduction] = await dbClient
+    .select()
+    .from(depositDeductions)
+    .where(eq(depositDeductions.id, deductionId))
+    .limit(1);
+  if (!deduction) throw new NotFoundError("Deduction not found");
+
+  const [notice] = await dbClient
+    .select()
+    .from(checkoutNotices)
+    .where(eq(checkoutNotices.id, deduction.checkoutNoticeId))
+    .limit(1);
+  if (!notice) throw new NotFoundError("Checkout notice not found");
+
+  const [resident] = await dbClient
+    .select()
+    .from(residents)
+    .where(eq(residents.id, notice.residentId))
+    .limit(1);
+
+  if (ctx.activeRole !== "RESIDENT" || resident?.userId !== ctx.userId) {
+    throw new ForbiddenError(
+      "Only the resident for this checkout notice can acknowledge proposed deductions"
+    );
+  }
+
+  if (deduction.status !== "PROPOSED") {
+    throw new ConflictError(`Deduction is ${deduction.status} and cannot be acknowledged`);
+  }
+
+  const now = new Date();
+  await dbClient
+    .update(depositDeductions)
+    .set({
+      status: "APPROVED",
+      residentAcknowledgedAt: now,
+      residentAcknowledgedByUserId: ctx.userId,
+      resolvedAt: now,
+      resolvedByUserId: ctx.userId,
+      resolutionNotes: "Acknowledged by resident",
+    })
+    .where(and(eq(depositDeductions.id, deduction.id), eq(depositDeductions.status, "PROPOSED")));
+
+  const recomputed = await recomputeCheckoutNumbers(dbClient, notice.id);
+
+  await writeAuditLog(dbClient, {
+    organizationId: notice.organizationId,
+    propertyId: notice.propertyId,
+    actorUserId: ctx.userId,
+    actorRole: ctx.activeRole,
+    action: "DEDUCTION_ACKNOWLEDGED",
+    entityType: "DepositDeduction",
+    entityId: deduction.id,
+    afterSafe: {
+      amountPaise: deduction.amountPaise,
+      refundablePaise: recomputed.notice.refundablePaise,
+    },
   });
 
   return recomputed.notice;
@@ -504,11 +625,16 @@ export async function confirmPhysicalExitAndSettleRefund(
       "Disputed deductions exist. Resolve or waive disputes before finalizing deposit settlement."
     );
   }
+  if (recomputed.hasProposed) {
+    throw new ConflictError(
+      "Unacknowledged proposed deductions exist. Resident must acknowledge them or dispute/resolve them before settlement."
+    );
+  }
 
   const maxRefundable = recomputed.notice.refundablePaise;
   if (input.refundAmountPaise < 0 || input.refundAmountPaise > maxRefundable) {
     throw new AppError(
-      `Refund amount (${input.refundAmountPaise}p) exceeds refundable balance (${maxRefundable}p)`,
+      `Refund amount (${formatINR(input.refundAmountPaise)}) exceeds refundable balance (${formatINR(maxRefundable)})`,
       422
     );
   }
@@ -527,8 +653,10 @@ export async function confirmPhysicalExitAndSettleRefund(
         .from(approvalRequests)
         .where(
           and(
+            eq(approvalRequests.organizationId, notice.organizationId),
             eq(approvalRequests.targetEntityId, notice.id),
             eq(approvalRequests.requestType, "REFUND"),
+            eq(approvalRequests.amountPaise, input.refundAmountPaise),
             eq(approvalRequests.status, "PENDING")
           )
         )
@@ -542,6 +670,12 @@ export async function confirmPhysicalExitAndSettleRefund(
         };
       }
 
+      const [residentRow] = await dbClient
+        .select({ fullName: residents.fullName })
+        .from(residents)
+        .where(eq(residents.id, notice.residentId))
+        .limit(1);
+
       const [req] = await dbClient
         .insert(approvalRequests)
         .values({
@@ -550,7 +684,9 @@ export async function confirmPhysicalExitAndSettleRefund(
           requestType: "REFUND",
           targetEntityId: notice.id,
           amountPaise: input.refundAmountPaise,
-          reason: `Deposit settlement refund for checkout ${notice.id}`,
+          reason: `Security deposit refund for ${residentRow?.fullName ?? "resident"} (INR ${(
+            input.refundAmountPaise / 100
+          ).toLocaleString("en-IN")})`,
           status: "PENDING",
           requestedByUserId: ctx.userId,
         })
@@ -562,39 +698,40 @@ export async function confirmPhysicalExitAndSettleRefund(
         idempotentReplay: false,
       };
     }
-
-    const [approval] = await dbClient
-      .select()
-      .from(approvalRequests)
-      .where(
-        and(
-          eq(approvalRequests.id, input.approvalRequestId),
-          eq(approvalRequests.status, "APPROVED")
-        )
-      )
-      .limit(1);
-
-    if (!approval || approval.reviewedByUserId === approval.requestedByUserId) {
-      throw new ForbiddenError(
-        "Maker-checker approval by a second authorizer is required for this refund"
-      );
-    }
   }
 
   return dbClient.transaction(async (tx) => {
     const now = new Date();
     const retentionDays = property?.retentionDaysAfterCheckout ?? 365;
 
-    // 1. Mark all proposed deductions as APPROVED upon final settlement
-    await tx
-      .update(depositDeductions)
-      .set({ status: "APPROVED", resolvedByUserId: ctx.userId, resolvedAt: now })
-      .where(
-        and(
-          eq(depositDeductions.checkoutNoticeId, notice.id),
-          eq(depositDeductions.status, "PROPOSED")
+    if (input.refundAmountPaise > threshold) {
+      const [claimed] = await tx
+        .update(approvalRequests)
+        .set({ consumedAt: now, consumedByUserId: ctx.userId })
+        .where(
+          and(
+            eq(approvalRequests.id, input.approvalRequestId!),
+            eq(approvalRequests.organizationId, notice.organizationId),
+            eq(approvalRequests.propertyId, notice.propertyId),
+            eq(approvalRequests.requestType, "REFUND"),
+            eq(approvalRequests.targetEntityId, notice.id),
+            eq(approvalRequests.amountPaise, input.refundAmountPaise),
+            eq(approvalRequests.status, "APPROVED"),
+            isNull(approvalRequests.consumedAt)
+          )
         )
-      );
+        .returning();
+
+      if (
+        !claimed ||
+        !claimed.reviewedByUserId ||
+        claimed.reviewedByUserId === claimed.requestedByUserId
+      ) {
+        throw new ForbiddenError(
+          "Valid, unused maker-checker approval by a second authorizer matching this checkout and exact refund amount is required"
+        );
+      }
+    }
 
     // 2. Confirm physical exit on Stay
     const [stay] = await tx
@@ -738,10 +875,15 @@ export async function completeHousekeepingTurnover(
   if (task.status === "COMPLETED") return task;
 
   return dbClient.transaction(async (tx) => {
+    const completedChecklist = (task.checklist ?? []).map((item) => ({
+      ...item,
+      done: true,
+    }));
     const [updated] = await tx
       .update(housekeepingTasks)
       .set({
         status: "COMPLETED",
+        checklist: completedChecklist,
         lostItemsNote: lostItemsNote ?? null,
         completedAt: new Date(),
       })

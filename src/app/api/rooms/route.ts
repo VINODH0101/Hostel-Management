@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, asc } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -14,6 +14,7 @@ import {
 } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { AppError, handleApiError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import {
   createRoomWithBeds,
   expireStaleHolds,
@@ -30,10 +31,31 @@ export async function GET(request: Request) {
     const propertyId = ctx.propertyId ?? url.searchParams.get("propertyId");
     if (!propertyId) throw new AppError("propertyId is required", 400);
 
+    const { page, limit, offset } = parsePagination(url, 200, 500);
     await expireStaleHolds(db, propertyId);
 
+    const roomWhere = and(
+      eq(rooms.organizationId, ctx.organizationId),
+      eq(rooms.propertyId, propertyId),
+      isNull(rooms.archivedAt)
+    );
+
+    const [roomTotalRow] = await db
+      .select({ value: count() })
+      .from(rooms)
+      .where(roomWhere);
+
+    const propRooms = await db
+      .select()
+      .from(rooms)
+      .where(roomWhere)
+      .orderBy(asc(rooms.roomNumber))
+      .limit(limit)
+      .offset(offset);
+
+    const roomIds = propRooms.map((r) => r.id);
+
     const [
-      propRooms,
       propBeds,
       propTypes,
       propBuildings,
@@ -42,26 +64,19 @@ export async function GET(request: Request) {
       activeHolds,
       occupancy,
     ] = await Promise.all([
-      db
-        .select()
-        .from(rooms)
-        .where(
-          and(
-            eq(rooms.organizationId, ctx.organizationId),
-            eq(rooms.propertyId, propertyId),
-            isNull(rooms.archivedAt)
-          )
-        ),
-      db
-        .select()
-        .from(beds)
-        .where(
-          and(
-            eq(beds.organizationId, ctx.organizationId),
-            eq(beds.propertyId, propertyId),
-            isNull(beds.archivedAt)
-          )
-        ),
+      roomIds.length > 0
+        ? db
+            .select()
+            .from(beds)
+            .where(
+              and(
+                eq(beds.organizationId, ctx.organizationId),
+                eq(beds.propertyId, propertyId),
+                inArray(beds.roomId, roomIds),
+                isNull(beds.archivedAt)
+              )
+            )
+        : Promise.resolve([]),
       db.select().from(roomTypes).where(eq(roomTypes.propertyId, propertyId)),
       db.select().from(buildings).where(eq(buildings.propertyId, propertyId)),
       db.select().from(floors).where(eq(floors.propertyId, propertyId)),
@@ -107,6 +122,7 @@ export async function GET(request: Request) {
       floors: propFloors,
       activeStays,
       activeHolds,
+      pagination: buildPaginationMeta(page, limit, Number(roomTotalRow?.value ?? 0)),
     });
   } catch (error) {
     return handleApiError(error);

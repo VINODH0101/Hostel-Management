@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { desc, eq } from "drizzle-orm";
+import { count, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -10,31 +10,59 @@ import {
   users,
 } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
-import { AppError, handleApiError } from "@/lib/errors";
+import { AppError, ForbiddenError, handleApiError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import {
   createSupportAccessGrant,
   PLAN_CATALOG,
   updateOrganizationSubscription,
 } from "@/lib/services/organization";
 
-export async function GET() {
+const PLATFORM_ORG_ROLES = new Set([
+  "PLATFORM_SUPER_ADMIN",
+  "SUPPORT_OPERATOR",
+  "HOSTEL_OWNER",
+  "INSTITUTION_ADMIN",
+  "HOSTEL_ADMIN",
+]);
+
+export async function GET(request: Request) {
   try {
     const ctx = await requireAuth();
+    const { page, limit, offset } = parsePagination(new URL(request.url), 50, 100);
 
     if (ctx.activeRole === "PLATFORM_SUPER_ADMIN") {
-      const orgs = await db.select().from(organizations);
-      const subs = await db.select().from(organizationSubscriptions);
-      const grants = await db
-        .select()
-        .from(supportAccessGrants)
-        .orderBy(desc(supportAccessGrants.createdAt));
-      const cases = await db
-        .select()
-        .from(supportCases)
-        .orderBy(desc(supportCases.createdAt));
-      const supportOperators = await db
-        .select({ id: users.id, email: users.email, fullName: users.fullName })
-        .from(users);
+      const [[orgsTotalRow], orgs, [casesTotalRow], cases, grants, supportOperators] =
+        await Promise.all([
+          db.select({ value: count() }).from(organizations),
+          db.select().from(organizations).limit(limit).offset(offset),
+          db.select({ value: count() }).from(supportCases),
+          db
+            .select()
+            .from(supportCases)
+            .orderBy(desc(supportCases.createdAt))
+            .limit(limit)
+            .offset(offset),
+          db
+            .select()
+            .from(supportAccessGrants)
+            .orderBy(desc(supportAccessGrants.createdAt))
+            .limit(limit)
+            .offset(offset),
+          db
+            .select({ id: users.id, email: users.email, fullName: users.fullName })
+            .from(users)
+            .limit(100),
+        ]);
+
+      const orgIds = orgs.map((o) => o.id);
+      const subs =
+        orgIds.length > 0
+          ? await db
+              .select()
+              .from(organizationSubscriptions)
+              .where(inArray(organizationSubscriptions.organizationId, orgIds))
+          : [];
 
       return NextResponse.json({
         orgs,
@@ -43,27 +71,55 @@ export async function GET() {
         cases,
         supportOperators,
         plans: PLAN_CATALOG,
+        pagination: {
+          orgs: buildPaginationMeta(page, limit, Number(orgsTotalRow?.value ?? 0)),
+          cases: buildPaginationMeta(page, limit, Number(casesTotalRow?.value ?? 0)),
+        },
       });
     }
 
+    if (!PLATFORM_ORG_ROLES.has(ctx.activeRole)) {
+      throw new ForbiddenError(
+        "Subscription plans and support cases are restricted to organization administrators"
+      );
+    }
     if (!ctx.organizationId) throw new AppError("Organization required", 400);
-    const [sub] = await db
-      .select()
-      .from(organizationSubscriptions)
-      .where(eq(organizationSubscriptions.organizationId, ctx.organizationId))
-      .limit(1);
-    const cases = await db
-      .select()
-      .from(supportCases)
-      .where(eq(supportCases.organizationId, ctx.organizationId))
-      .orderBy(desc(supportCases.createdAt));
-    const grants = await db
-      .select()
-      .from(supportAccessGrants)
-      .where(eq(supportAccessGrants.organizationId, ctx.organizationId))
-      .orderBy(desc(supportAccessGrants.createdAt));
 
-    return NextResponse.json({ sub, cases, grants, plans: PLAN_CATALOG });
+    const [[sub], [casesTotalRow], cases, grants] = await Promise.all([
+      db
+        .select()
+        .from(organizationSubscriptions)
+        .where(eq(organizationSubscriptions.organizationId, ctx.organizationId))
+        .limit(1),
+      db
+        .select({ value: count() })
+        .from(supportCases)
+        .where(eq(supportCases.organizationId, ctx.organizationId)),
+      db
+        .select()
+        .from(supportCases)
+        .where(eq(supportCases.organizationId, ctx.organizationId))
+        .orderBy(desc(supportCases.createdAt))
+        .limit(limit)
+        .offset(offset),
+      db
+        .select()
+        .from(supportAccessGrants)
+        .where(eq(supportAccessGrants.organizationId, ctx.organizationId))
+        .orderBy(desc(supportAccessGrants.createdAt))
+        .limit(limit)
+        .offset(offset),
+    ]);
+
+    return NextResponse.json({
+      sub,
+      cases,
+      grants,
+      plans: PLAN_CATALOG,
+      pagination: {
+        cases: buildPaginationMeta(page, limit, Number(casesTotalRow?.value ?? 0)),
+      },
+    });
   } catch (error) {
     return handleApiError(error);
   }
@@ -125,6 +181,11 @@ export async function POST(request: Request) {
       return NextResponse.json({ grant: revoked });
     }
 
+    if (!PLATFORM_ORG_ROLES.has(ctx.activeRole)) {
+      throw new ForbiddenError(
+        "Support cases can only be raised by organization administrators"
+      );
+    }
     if (!ctx.organizationId) throw new AppError("Organization required", 400);
     const [createdCase] = await db
       .insert(supportCases)

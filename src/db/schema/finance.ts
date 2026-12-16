@@ -141,6 +141,9 @@ export const payments = pgTable(
     verifiedByUserId: uuid("verified_by_user_id").references(() => users.id),
     verifiedAt: timestamp("verified_at", { withTimezone: true }),
     rejectionReason: text("rejection_reason"),
+    reversedByUserId: uuid("reversed_by_user_id").references(() => users.id),
+    reversedAt: timestamp("reversed_at", { withTimezone: true }),
+    reversalReason: text("reversal_reason"),
     settlementBatchId: uuid("settlement_batch_id"),
     paidAt: timestamp("paid_at", { withTimezone: true }),
     createdByUserId: uuid("created_by_user_id")
@@ -229,6 +232,8 @@ export const approvalRequests = pgTable("approval_requests", {
   reviewedByUserId: uuid("reviewed_by_user_id").references(() => users.id),
   reviewedAt: timestamp("reviewed_at", { withTimezone: true }),
   reviewNotes: text("review_notes"),
+  consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  consumedByUserId: uuid("consumed_by_user_id").references(() => users.id),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -312,6 +317,12 @@ export const depositDeductions = pgTable("deposit_deductions", {
   resolvedByUserId: uuid("resolved_by_user_id").references(() => users.id),
   resolvedAt: timestamp("resolved_at", { withTimezone: true }),
   resolutionNotes: text("resolution_notes"),
+  residentAcknowledgedAt: timestamp("resident_acknowledged_at", {
+    withTimezone: true,
+  }),
+  residentAcknowledgedByUserId: uuid("resident_acknowledged_by_user_id").references(
+    () => users.id
+  ),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 

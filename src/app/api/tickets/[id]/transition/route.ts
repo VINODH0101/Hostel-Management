@@ -3,6 +3,10 @@ import { z } from "zod";
 import { db } from "@/db";
 import { requireAuth } from "@/lib/auth/session";
 import { handleApiError } from "@/lib/errors";
+import {
+  notifyTicketUpdateWhatsApp,
+  resolveAppBaseUrl,
+} from "@/lib/notifications/whatsapp";
 import { transitionMaintenanceTicket } from "@/lib/services/operations";
 
 const transitionSchema = z.object({
@@ -29,6 +33,13 @@ export async function POST(
       ticketId: id,
       ...body,
     });
+    await notifyTicketUpdateWhatsApp(
+      db,
+      resolveAppBaseUrl(request),
+      ticket.id,
+      body.nextStatus,
+      body.comment
+    ).catch(() => null);
     return NextResponse.json({ ticket });
   } catch (error) {
     return handleApiError(error);

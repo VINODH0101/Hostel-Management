@@ -24,13 +24,20 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { AuthLoader } from "@/components/ui/auth-loader";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { ThemeToggle } from "@/components/layout/theme-toggle";
 import type { ShellContextData } from "@/lib/auth/server-helpers";
-import { hasPermission, ROLE_LABELS, type RoleType } from "@/lib/rbac/policies";
+import { readJsonSafe } from "@/lib/http";
+import {
+  getDefaultHomeRoute,
+  hasPermission,
+  ROLE_LABELS,
+  type RoleType,
+} from "@/lib/rbac/policies";
 import { formatINR } from "@/lib/money";
 import { cn } from "@/lib/utils";
 
@@ -48,7 +55,10 @@ const NAV_ITEMS: NavItem[] = [
     label: "Overview",
     group: "Core",
     icon: LayoutDashboard,
-    visible: (r) => r !== "RESIDENT" && r !== "PARENT_GUARDIAN",
+    visible: (r) =>
+      r !== "RESIDENT" &&
+      r !== "PARENT_GUARDIAN" &&
+      hasPermission(r, "overview:read"),
   },
   {
     href: "/portal",
@@ -189,7 +199,17 @@ export function AppShell({
   const searchRef = React.useRef<HTMLInputElement>(null);
   const searchBoxRef = React.useRef<HTMLDivElement>(null);
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const [navStart, setNavStart] = React.useState<{ href: string; fromPath: string } | null>(
+    null
+  );
+  const [roleSwitchFrom, setRoleSwitchFrom] = React.useState<string | null>(null);
+  const [signingOut, setSigningOut] = React.useState(false);
   const [searchQuery, setSearchQuery] = React.useState("");
+
+  const navigatingHref =
+    navStart && navStart.fromPath === pathname ? navStart.href : null;
+  const switchingRole =
+    roleSwitchFrom !== null && roleSwitchFrom === context.auth.activeAssignmentId;
   const [searching, setSearching] = React.useState(false);
   const [searchResults, setSearchResults] = React.useState<{
     residents: Array<{ id: string; fullName: string; phone: string }>;
@@ -212,27 +232,34 @@ export function AppShell({
     visibleNav.find((item) => isActivePath(pathname, item.href))?.label ??
     "Dashboard";
 
-  const homeHref =
-    context.auth.activeRole === "RESIDENT"
-      ? "/portal"
-      : context.auth.activeRole === "PARENT_GUARDIAN"
-        ? "/guardian"
-        : "/overview";
+  const homeHref = getDefaultHomeRoute(context.auth.activeRole);
 
   async function handleLogout() {
-    await fetch("/api/auth/logout", { method: "POST" });
-    router.push("/login");
-    router.refresh();
+    setSigningOut(true);
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+      router.push("/login");
+      router.refresh();
+    } catch {
+      setSigningOut(false);
+    }
   }
 
   async function handleRoleSwitch(assignmentId: string) {
-    const res = await fetch("/api/auth/me", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ assignmentId }),
-    });
-    if (res.ok) {
-      router.refresh();
+    setRoleSwitchFrom(context.auth.activeAssignmentId);
+    try {
+      const res = await fetch("/api/auth/me", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ assignmentId }),
+      });
+      if (res.ok) {
+        router.refresh();
+      } else {
+        setRoleSwitchFrom(null);
+      }
+    } catch {
+      setRoleSwitchFrom(null);
     }
   }
 
@@ -288,9 +315,11 @@ export function AppShell({
       try {
         const res = await fetch(`/api/overview?q=${encodeURIComponent(trimmed)}`);
         if (res.ok && active) {
-          const data = await res.json();
-          setSearchResults(data.results);
+          const data = await readJsonSafe<{ results?: typeof searchResults }>(res);
+          if (data?.results) setSearchResults(data.results);
         }
+      } catch {
+        if (active) setSearchResults(null);
       } finally {
         if (active) setSearching(false);
       }
@@ -321,23 +350,27 @@ export function AppShell({
           {items.map((item) => {
             const Icon = item.icon;
             const active = isActivePath(pathname, item.href);
+            const isNavigating = navigatingHref === item.href;
             return (
               <Link
                 key={item.href}
                 href={item.href}
                 aria-current={active ? "page" : undefined}
-                onClick={() => setMobileOpen(false)}
+                onClick={() => {
+                  setMobileOpen(false);
+                  if (!active) setNavStart({ href: item.href, fromPath: pathname });
+                }}
                 className={cn(
-                  "group relative flex items-center gap-3 rounded-xl px-3 py-2 text-sm font-medium transition-colors duration-150",
+                  "group relative flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all duration-150",
                   active
-                    ? "bg-primary/10 text-primary"
-                    : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground"
+                    ? "border border-indigo-500/20 bg-gradient-to-r from-indigo-500/14 via-indigo-500/7 to-transparent text-primary font-semibold shadow-2xs dark:border-indigo-400/25 dark:from-indigo-500/22"
+                    : "border border-transparent text-muted-foreground hover:bg-secondary/75 hover:text-foreground"
                 )}
               >
                 {active && (
                   <span
                     aria-hidden="true"
-                    className="absolute inset-y-1.5 left-0 w-1 rounded-full bg-primary"
+                    className="absolute inset-y-2 left-0 w-1 rounded-full bg-gradient-to-b from-indigo-500 to-teal-500"
                   />
                 )}
                 <Icon
@@ -348,6 +381,12 @@ export function AppShell({
                   aria-hidden="true"
                 />
                 <span className="truncate">{item.label}</span>
+                {isNavigating && (
+                  <Loader2
+                    className="ml-auto h-3.5 w-3.5 shrink-0 animate-spin text-primary"
+                    aria-hidden="true"
+                  />
+                )}
               </Link>
             );
           })}
@@ -357,23 +396,23 @@ export function AppShell({
   );
 
   const userSummary = (
-    <div className="rounded-xl border border-border/70 bg-secondary/40 p-2.5">
+    <div className="rounded-xl border border-border/75 bg-gradient-to-br from-secondary/75 to-secondary/30 p-3 shadow-2xs">
       <div className="flex items-center gap-2.5">
-        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-primary to-indigo-600 text-xs font-bold text-white shadow-sm">
+        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-indigo-600 to-teal-500 text-xs font-bold text-white shadow-sm ring-2 ring-background">
           {getInitials(context.auth.fullName)}
         </div>
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-semibold text-foreground">
             {context.auth.fullName}
           </p>
-          <p className="truncate text-[11px] text-muted-foreground">
+          <p className="truncate text-[11px] font-medium text-muted-foreground">
             {ROLE_LABELS[context.auth.activeRole]}
           </p>
         </div>
         <Button
           variant="ghost"
           size="icon"
-          className="h-8 w-8 shrink-0 text-muted-foreground"
+          className="h-8 w-8 shrink-0 text-muted-foreground hover:text-destructive"
           onClick={handleLogout}
           aria-label="Sign out"
           title="Sign out"
@@ -382,14 +421,16 @@ export function AppShell({
         </Button>
       </div>
       {context.subscription && (
-        <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/60 pt-2 text-[10px] uppercase tracking-wide text-muted-foreground">
-          <span className="truncate">{context.subscription.tier}</span>
-          <span className="inline-flex items-center gap-1">
+        <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border/60 pt-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+          <span className="inline-flex items-center gap-1 rounded-md bg-background/80 px-1.5 py-0.5 text-primary">
+            {context.subscription.tier}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
             <span
               className={cn(
-                "h-1.5 w-1.5 rounded-full",
+                "h-2 w-2 rounded-full",
                 context.subscription.status === "ACTIVE"
-                  ? "bg-emerald-500"
+                  ? "bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.7)]"
                   : "bg-amber-500"
               )}
               aria-hidden="true"
@@ -403,6 +444,22 @@ export function AppShell({
 
   return (
     <div className="flex min-h-screen flex-col bg-background md:flex-row">
+      {navigatingHref && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-x-0 top-0 z-50 h-0.5 bg-gradient-to-r from-indigo-500 via-primary to-teal-400 animate-pulse"
+        />
+      )}
+      <AuthLoader
+        open={switchingRole}
+        title="Switching active role"
+        subtitle="Reloading scoped permissions and workspace navigation…"
+      />
+      <AuthLoader
+        open={signingOut}
+        title="Signing out"
+        subtitle="Closing your session securely…"
+      />
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-50 focus:rounded-md focus:bg-primary focus:px-3 focus:py-2 focus:text-sm focus:text-primary-foreground"
@@ -411,12 +468,12 @@ export function AppShell({
       </a>
 
       {/* Desktop Sidebar */}
-      <aside className="sticky top-0 hidden h-screen shrink-0 flex-col border-r border-border/70 bg-card md:flex md:w-64">
+      <aside className="sticky top-0 hidden h-screen shrink-0 flex-col border-r border-border/75 bg-card/95 backdrop-blur-xl md:flex md:w-64">
         <Link
           href={homeHref}
-          className="flex min-w-0 items-center gap-2.5 border-b border-border/70 px-4 py-4"
+          className="flex min-w-0 items-center gap-2.5 border-b border-border/70 px-4 py-4 transition-opacity hover:opacity-90"
         >
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 text-sm font-bold text-white shadow-sm ring-1 ring-inset ring-white/20">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 via-indigo-700 to-teal-500 text-sm font-bold text-white shadow-sm ring-1 ring-inset ring-white/25">
             H
           </div>
           <div className="min-w-0">
@@ -448,7 +505,7 @@ export function AppShell({
           >
             <div className="flex items-center justify-between border-b border-border/70 px-4 py-3.5">
               <div className="flex items-center gap-2.5">
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-indigo-700 text-xs font-bold text-white">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-indigo-600 via-indigo-700 to-teal-500 text-xs font-bold text-white">
                   H
                 </div>
                 <div className="min-w-0">
@@ -477,7 +534,7 @@ export function AppShell({
 
       {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col pb-16 md:pb-0">
-        <header className="sticky top-0 z-30 border-b border-border/70 bg-card/85 backdrop-blur-md">
+        <header className="sticky top-0 z-30 border-b border-border/75 bg-card/85 backdrop-blur-xl">
           <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-6">
             <div className="flex min-w-0 items-center gap-2">
               <Button
@@ -513,7 +570,7 @@ export function AppShell({
               {context.auth.availableAssignments.length > 1 && (
                 <Select
                   aria-label="Active role"
-                  className="h-9 max-w-[190px] text-xs"
+                  className="h-9 max-w-[190px] sm:max-w-[240px] text-xs"
                   value={context.auth.activeAssignmentId}
                   onChange={(e) => void handleRoleSwitch(e.target.value)}
                 >
@@ -528,8 +585,9 @@ export function AppShell({
             </div>
 
             <div className="flex min-w-0 flex-1 items-center justify-end gap-2 sm:flex-initial">
-              {context.auth.activeRole !== "RESIDENT" &&
-                context.auth.activeRole !== "PARENT_GUARDIAN" && (
+              {(hasPermission(context.auth.activeRole, "resident:read") ||
+                hasPermission(context.auth.activeRole, "bed:read") ||
+                hasPermission(context.auth.activeRole, "payment:read")) && (
                   <div ref={searchBoxRef} className="relative w-full max-w-sm">
                     <Search
                       className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
@@ -695,6 +753,9 @@ export function AppShell({
                   key={item.href}
                   href={item.href}
                   aria-current={active ? "page" : undefined}
+                  onClick={() => {
+                    if (!active) setNavStart({ href: item.href, fromPath: pathname });
+                  }}
                   className={cn(
                     "flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-lg px-1 py-1 text-[10px] font-medium transition-colors",
                     active

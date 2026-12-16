@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { and, count, eq, isNull, ne } from "drizzle-orm";
 import type { AppDatabase } from "@/db";
 import {
@@ -29,10 +30,15 @@ import {
 } from "@/lib/errors";
 import {
   getDefaultModulesForMode,
+  ROLE_LABELS,
   type PropertyMode,
   type RoleType,
 } from "@/lib/rbac/policies";
 import { generateReferenceCode } from "@/lib/utils";
+
+function hashVerificationToken(rawToken: string): string {
+  return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
 
 export const PLAN_CATALOG = {
   FREE: { maxBeds: 10, maxProperties: 1, monthlyPricePaise: 0, label: "Free" },
@@ -110,6 +116,10 @@ export async function registerOrganizationWithOwner(
       trialEndsAt: tier === "FREE" ? null : trialEndsAt,
     });
 
+    const verificationToken = crypto.randomBytes(32).toString("hex");
+    const verificationHash = hashVerificationToken(verificationToken);
+    const verificationExpiry = new Date(Date.now() + 24 * 3600 * 1000);
+
     const [owner] = await tx
       .insert(users)
       .values({
@@ -117,6 +127,8 @@ export async function registerOrganizationWithOwner(
         phone: input.contactPhone,
         fullName: input.ownerName,
         passwordHash,
+        emailVerificationTokenHash: verificationHash,
+        emailVerificationExpiresAt: verificationExpiry,
       })
       .returning();
 
@@ -184,8 +196,89 @@ export async function registerOrganizationWithOwner(
       afterSafe: { orgName: org.name, tier, propertyCode: property.code },
     });
 
-    return { org, owner, property };
+    return { org, owner, property, verificationToken };
   });
+}
+
+export async function verifyUserEmailByToken(
+  dbClient: AppDatabase,
+  rawToken: string
+) {
+  const token = rawToken.trim();
+  if (!token) {
+    throw new AppError("Invalid email verification token", 400, "INVALID_VERIFICATION_TOKEN");
+  }
+
+  const tokenHash = hashVerificationToken(token);
+  const [user] = await dbClient
+    .select()
+    .from(users)
+    .where(eq(users.emailVerificationTokenHash, tokenHash))
+    .limit(1);
+
+  if (!user) {
+    throw new AppError(
+      "Invalid or already used email verification link",
+      400,
+      "INVALID_VERIFICATION_TOKEN"
+    );
+  }
+
+  if (user.emailVerificationExpiresAt && user.emailVerificationExpiresAt < new Date()) {
+    throw new AppError(
+      "Email verification link has expired. Please request a new link.",
+      400,
+      "VERIFICATION_EXPIRED"
+    );
+  }
+
+  const verifiedAt = new Date();
+  const [updated] = await dbClient
+    .update(users)
+    .set({
+      emailVerifiedAt: verifiedAt,
+      emailVerificationTokenHash: null,
+      emailVerificationExpiresAt: null,
+    })
+    .where(eq(users.id, user.id))
+    .returning();
+
+  return {
+    userId: updated!.id,
+    email: updated!.email,
+    fullName: updated!.fullName,
+    emailVerifiedAt: updated!.emailVerifiedAt,
+  };
+}
+
+export async function issueEmailVerificationToken(
+  dbClient: AppDatabase,
+  email: string
+) {
+  const normalized = email.trim().toLowerCase();
+  const [user] = await dbClient
+    .select()
+    .from(users)
+    .where(eq(users.email, normalized))
+    .limit(1);
+
+  if (!user || user.emailVerifiedAt) {
+    return null;
+  }
+
+  const verificationToken = crypto.randomBytes(32).toString("hex");
+  const verificationHash = hashVerificationToken(verificationToken);
+  const verificationExpiry = new Date(Date.now() + 24 * 3600 * 1000);
+
+  await dbClient
+    .update(users)
+    .set({
+      emailVerificationTokenHash: verificationHash,
+      emailVerificationExpiresAt: verificationExpiry,
+    })
+    .where(eq(users.id, user.id));
+
+  return { user, verificationToken };
 }
 
 export async function assertBedQuotaAvailable(
@@ -413,22 +506,48 @@ export async function inviteStaffMember(
     throw new AppError("Cannot invite platform-level roles inside a tenant org", 403);
   }
 
+  const normalizedEmail = input.email.trim().toLowerCase();
   const token = `INV-${crypto.randomUUID()}`;
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
-  const [invite] = await dbClient
-    .insert(staffInvitations)
-    .values({
-      organizationId: ctx.organizationId,
-      propertyId: input.propertyId ?? null,
-      email: input.email.toLowerCase(),
-      fullName: input.fullName,
-      role: input.role,
-      token,
-      invitedByUserId: ctx.userId,
-      expiresAt,
-    })
-    .returning();
+  const [existingPending] = await dbClient
+    .select()
+    .from(staffInvitations)
+    .where(
+      and(
+        eq(staffInvitations.organizationId, ctx.organizationId),
+        eq(staffInvitations.email, normalizedEmail),
+        isNull(staffInvitations.acceptedAt),
+        isNull(staffInvitations.revokedAt)
+      )
+    )
+    .limit(1);
+
+  const [invite] = existingPending
+    ? await dbClient
+        .update(staffInvitations)
+        .set({
+          fullName: input.fullName.trim(),
+          role: input.role,
+          propertyId: input.propertyId ?? null,
+          token,
+          expiresAt,
+        })
+        .where(eq(staffInvitations.id, existingPending.id))
+        .returning()
+    : await dbClient
+        .insert(staffInvitations)
+        .values({
+          organizationId: ctx.organizationId,
+          propertyId: input.propertyId ?? null,
+          email: normalizedEmail,
+          fullName: input.fullName.trim(),
+          role: input.role,
+          token,
+          invitedByUserId: ctx.userId,
+          expiresAt,
+        })
+        .returning();
 
   await writeAuditLog(dbClient, {
     organizationId: ctx.organizationId,
@@ -438,10 +557,79 @@ export async function inviteStaffMember(
     action: "STAFF_INVITED",
     entityType: "StaffInvitation",
     entityId: invite!.id,
-    afterSafe: { email: input.email.toLowerCase(), role: input.role },
+    afterSafe: { email: normalizedEmail, role: input.role, refreshed: Boolean(existingPending) },
   });
 
   return invite!;
+}
+
+export async function getStaffInvitationPreview(
+  dbClient: AppDatabase,
+  token: string
+) {
+  const [invite] = await dbClient
+    .select()
+    .from(staffInvitations)
+    .where(eq(staffInvitations.token, token))
+    .limit(1);
+
+  if (!invite || invite.revokedAt || invite.acceptedAt || invite.expiresAt < new Date()) {
+    throw new AppError("Invitation is invalid, expired, or revoked", 400);
+  }
+
+  const [org] = await dbClient
+    .select({ name: organizations.name })
+    .from(organizations)
+    .where(eq(organizations.id, invite.organizationId))
+    .limit(1);
+
+  const [prop] = invite.propertyId
+    ? await dbClient
+        .select({ name: properties.name })
+        .from(properties)
+        .where(eq(properties.id, invite.propertyId))
+        .limit(1)
+    : [null];
+
+  return {
+    fullName: invite.fullName,
+    email: invite.email,
+    role: invite.role,
+    roleLabel: ROLE_LABELS[invite.role],
+    organizationName: org?.name ?? "HostelOps Organization",
+    propertyName: prop?.name ?? "All Properties",
+    expiresAt: invite.expiresAt,
+  };
+}
+
+export async function revokeStaffInvitation(
+  dbClient: AppDatabase,
+  ctx: AuthContext,
+  inviteId: string
+) {
+  const [invite] = await dbClient
+    .select()
+    .from(staffInvitations)
+    .where(eq(staffInvitations.id, inviteId))
+    .limit(1);
+  if (!invite) throw new NotFoundError("Invitation not found");
+
+  requirePermission(ctx, "staff:manage", {
+    organizationId: invite.organizationId,
+    propertyId: invite.propertyId,
+  });
+
+  if (invite.acceptedAt) {
+    throw new ConflictError("Cannot revoke an invitation that has already been accepted");
+  }
+
+  const [updated] = await dbClient
+    .update(staffInvitations)
+    .set({ revokedAt: new Date() })
+    .where(eq(staffInvitations.id, invite.id))
+    .returning();
+
+  return updated!;
 }
 
 export async function acceptStaffInvitation(
@@ -466,15 +654,29 @@ export async function acceptStaffInvitation(
       .where(eq(users.email, invite.email))
       .limit(1);
 
+    const passwordHash = await hashPassword(password);
     if (!user) {
-      const passwordHash = await hashPassword(password);
       [user] = await tx
         .insert(users)
         .values({
           email: invite.email,
           fullName: invite.fullName,
           passwordHash,
+          emailVerifiedAt: new Date(),
         })
+        .returning();
+    } else {
+      [user] = await tx
+        .update(users)
+        .set({
+          passwordHash,
+          fullName: invite.fullName || user.fullName,
+          emailVerifiedAt: user.emailVerifiedAt ?? new Date(),
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          tokenVersion: user.tokenVersion + 1,
+        })
+        .where(eq(users.id, user.id))
         .returning();
     }
 
@@ -653,4 +855,64 @@ export async function updateOrganizationSubscription(
   });
 
   return updated;
+}
+
+export async function updateOrganizationWhatsAppSettings(
+  dbClient: AppDatabase,
+  ctx: AuthContext,
+  input: {
+    whatsappEnabled: boolean;
+    whatsappPhoneNumberId?: string | null;
+    whatsappBusinessNumber?: string | null;
+  }
+) {
+  if (!ctx.organizationId) throw new AppError("Organization required", 400);
+  requirePermission(ctx, "property:manage", {
+    organizationId: ctx.organizationId,
+  });
+
+  const [existing] = await dbClient
+    .select()
+    .from(organizations)
+    .where(eq(organizations.id, ctx.organizationId))
+    .limit(1);
+  if (!existing) throw new NotFoundError("Organization not found");
+
+  const phoneNumberId = input.whatsappPhoneNumberId?.trim() || null;
+  const businessNumber = input.whatsappBusinessNumber?.trim() || null;
+
+  const [updated] = await dbClient
+    .update(organizations)
+    .set({
+      whatsappEnabled: input.whatsappEnabled,
+      whatsappPhoneNumberId: phoneNumberId,
+      whatsappBusinessNumber: businessNumber,
+    })
+    .where(eq(organizations.id, existing.id))
+    .returning();
+
+  await writeAuditLog(dbClient, {
+    organizationId: existing.id,
+    actorUserId: ctx.userId,
+    actorRole: ctx.activeRole,
+    action: "WHATSAPP_SETTINGS_UPDATED",
+    entityType: "Organization",
+    entityId: existing.id,
+    beforeSafe: {
+      whatsappEnabled: existing.whatsappEnabled,
+      whatsappPhoneNumberId: existing.whatsappPhoneNumberId,
+      whatsappBusinessNumber: existing.whatsappBusinessNumber,
+    },
+    afterSafe: {
+      whatsappEnabled: updated!.whatsappEnabled,
+      whatsappPhoneNumberId: updated!.whatsappPhoneNumberId,
+      whatsappBusinessNumber: updated!.whatsappBusinessNumber,
+    },
+  });
+
+  return {
+    whatsappEnabled: updated!.whatsappEnabled,
+    whatsappPhoneNumberId: updated!.whatsappPhoneNumberId,
+    whatsappBusinessNumber: updated!.whatsappBusinessNumber,
+  };
 }

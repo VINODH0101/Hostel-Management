@@ -113,6 +113,7 @@ export const residents = pgTable(
     guardianConsentVerified: boolean("guardian_consent_verified")
       .notNull()
       .default(false),
+    whatsappOptIn: boolean("whatsapp_opt_in").notNull().default(true),
     onboardingStatus: onboardingStatusEnum("onboarding_status")
       .notNull()
       .default("INVITED"),
@@ -153,6 +154,18 @@ export const residentDocuments = pgTable(
   },
   (table) => [index("idx_res_docs_resident").on(table.residentId)]
 );
+
+export const storedFileBlobs = pgTable("stored_file_blobs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  organizationId: uuid("organization_id")
+    .notNull()
+    .references(() => organizations.id),
+  storageKey: text("storage_key").notNull().unique(),
+  mimeType: text("mime_type").notNull(),
+  sizeBytes: integer("size_bytes").notNull(),
+  dataBase64: text("data_base64").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
 
 export const reservationHolds = pgTable(
   "reservation_holds",

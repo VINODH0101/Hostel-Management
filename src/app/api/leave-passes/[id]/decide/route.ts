@@ -4,6 +4,10 @@ import { db } from "@/db";
 import { requireAuth } from "@/lib/auth/session";
 import { handleApiError } from "@/lib/errors";
 import {
+  notifyLeavePassDecisionWhatsApp,
+  resolveAppBaseUrl,
+} from "@/lib/notifications/whatsapp";
+import {
   guardianDecideLeavePass,
   wardenDecideLeavePass,
 } from "@/lib/services/institutional";
@@ -37,6 +41,13 @@ export async function POST(
         body.decision,
         body.reason
       );
+      if (body.decision === "REJECT") {
+        await notifyLeavePassDecisionWhatsApp(
+          db,
+          resolveAppBaseUrl(request),
+          pass.id
+        ).catch(() => null);
+      }
       return NextResponse.json({ leavePass: pass });
     }
 
@@ -47,6 +58,11 @@ export async function POST(
       body.decision,
       body.reason
     );
+    await notifyLeavePassDecisionWhatsApp(
+      db,
+      resolveAppBaseUrl(request),
+      result.pass.id
+    ).catch(() => null);
     return NextResponse.json(result);
   } catch (error) {
     return handleApiError(error);

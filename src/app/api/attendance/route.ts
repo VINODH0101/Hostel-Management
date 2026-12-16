@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { and, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { attendanceMarks, attendanceSessions } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { AppError, handleApiError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import { recordRollCallAttendance } from "@/lib/services/institutional";
 
 export async function GET(request: Request) {
@@ -17,23 +18,42 @@ export async function GET(request: Request) {
 
     const url = new URL(request.url);
     const propertyId = ctx.propertyId ?? url.searchParams.get("propertyId");
+    const { page, limit, offset } = parsePagination(url, 20, 100);
+
+    const whereClause = propertyId
+      ? and(
+          eq(attendanceSessions.organizationId, ctx.organizationId),
+          eq(attendanceSessions.propertyId, propertyId)
+        )
+      : eq(attendanceSessions.organizationId, ctx.organizationId);
+
+    const [totalRow] = await db
+      .select({ value: count() })
+      .from(attendanceSessions)
+      .where(whereClause);
 
     const sessions = await db
       .select()
       .from(attendanceSessions)
-      .where(
-        propertyId
-          ? and(
-              eq(attendanceSessions.organizationId, ctx.organizationId),
-              eq(attendanceSessions.propertyId, propertyId)
-            )
-          : eq(attendanceSessions.organizationId, ctx.organizationId)
-      )
+      .where(whereClause)
       .orderBy(desc(attendanceSessions.sessionDate))
-      .limit(20);
+      .limit(limit)
+      .offset(offset);
 
-    const marks = await db.select().from(attendanceMarks);
-    return NextResponse.json({ sessions, marks });
+    const sessionIds = sessions.map((s) => s.id);
+    const marks =
+      sessionIds.length > 0
+        ? await db
+            .select()
+            .from(attendanceMarks)
+            .where(inArray(attendanceMarks.sessionId, sessionIds))
+        : [];
+
+    return NextResponse.json({
+      sessions,
+      marks,
+      pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
+    });
   } catch (error) {
     return handleApiError(error);
   }

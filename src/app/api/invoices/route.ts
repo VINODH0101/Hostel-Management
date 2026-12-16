@@ -1,10 +1,20 @@
 import { NextResponse } from "next/server";
-import { and, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { invoices, residents } from "@/db/schema";
+import { invoices, properties, residents } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
+import { formatDateIN } from "@/lib/date";
+import { getEnv } from "@/lib/env";
 import { AppError, handleApiError } from "@/lib/errors";
+import { formatINR } from "@/lib/money";
+import { sendRentDueEmail } from "@/lib/notifications/email";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
+import {
+  notifyGeneratedInvoicesWhatsApp,
+  resolveAppBaseUrl,
+  runInBatches,
+} from "@/lib/notifications/whatsapp";
 import { generateBillingCycleForProperty } from "@/lib/services/finance";
 
 export async function GET(request: Request) {
@@ -12,6 +22,7 @@ export async function GET(request: Request) {
     const ctx = await requireAuth();
     const url = new URL(request.url);
     const propertyId = ctx.propertyId ?? url.searchParams.get("propertyId");
+    const { page, limit, offset } = parsePagination(url, 50, 100);
 
     if (ctx.activeRole === "RESIDENT") {
       const [resident] = await db
@@ -19,13 +30,28 @@ export async function GET(request: Request) {
         .from(residents)
         .where(eq(residents.userId, ctx.userId))
         .limit(1);
-      if (!resident) return NextResponse.json({ invoices: [] });
+      if (!resident) {
+        return NextResponse.json({
+          invoices: [],
+          pagination: buildPaginationMeta(page, limit, 0),
+        });
+      }
+      const whereClause = eq(invoices.residentId, resident.id);
+      const [totalRow] = await db
+        .select({ value: count() })
+        .from(invoices)
+        .where(whereClause);
       const rows = await db
         .select()
         .from(invoices)
-        .where(eq(invoices.residentId, resident.id))
-        .orderBy(desc(invoices.issuedAt));
-      return NextResponse.json({ invoices: rows });
+        .where(whereClause)
+        .orderBy(desc(invoices.issuedAt))
+        .limit(limit)
+        .offset(offset);
+      return NextResponse.json({
+        invoices: rows,
+        pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
+      });
     }
 
     requirePermission(ctx, "invoice:read", {
@@ -33,6 +59,18 @@ export async function GET(request: Request) {
       propertyId,
     });
     if (!ctx.organizationId) throw new AppError("Organization required", 400);
+
+    const whereClause = propertyId
+      ? and(
+          eq(invoices.organizationId, ctx.organizationId),
+          eq(invoices.propertyId, propertyId)
+        )
+      : eq(invoices.organizationId, ctx.organizationId);
+
+    const [totalRow] = await db
+      .select({ value: count() })
+      .from(invoices)
+      .where(whereClause);
 
     const rows = await db
       .select({
@@ -51,17 +89,15 @@ export async function GET(request: Request) {
       })
       .from(invoices)
       .innerJoin(residents, eq(invoices.residentId, residents.id))
-      .where(
-        propertyId
-          ? and(
-              eq(invoices.organizationId, ctx.organizationId),
-              eq(invoices.propertyId, propertyId)
-            )
-          : eq(invoices.organizationId, ctx.organizationId)
-      )
-      .orderBy(desc(invoices.issuedAt));
+      .where(whereClause)
+      .orderBy(desc(invoices.issuedAt))
+      .limit(limit)
+      .offset(offset);
 
-    return NextResponse.json({ invoices: rows });
+    return NextResponse.json({
+      invoices: rows,
+      pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
+    });
   } catch (error) {
     return handleApiError(error);
   }
@@ -74,6 +110,7 @@ const generateSchema = z.object({
   dueInDays: z.number().int().min(1).max(30).optional(),
   extraChargePaise: z.number().int().min(0).optional(),
   extraChargeLabel: z.string().max(120).optional(),
+  sendEmail: z.boolean().optional(),
 });
 
 export async function POST(request: Request) {
@@ -84,7 +121,67 @@ export async function POST(request: Request) {
       ...body,
       cycleDate: body.cycleDate ? new Date(body.cycleDate) : undefined,
     });
-    return NextResponse.json(result, { status: 201 });
+    const baseUrl = resolveAppBaseUrl(request);
+    const whatsappSummary = await notifyGeneratedInvoicesWhatsApp(
+      db,
+      baseUrl,
+      result.createdInvoiceIds
+    ).catch(() => ({ whatsappSentCount: 0, whatsappReadyLinks: [] }));
+
+    let emailSentCount = 0;
+    const env = getEnv();
+    const shouldSendEmails =
+      body.sendEmail === true ||
+      (body.sendEmail !== false && Boolean(env.RESEND_API_KEY && env.EMAIL_FROM));
+
+    if (shouldSendEmails && result.createdInvoiceIds.length > 0) {
+      const invRows = await db
+        .select({
+          invoiceNumber: invoices.invoiceNumber,
+          cycleKey: invoices.cycleKey,
+          totalPaise: invoices.totalPaise,
+          paidPaise: invoices.paidPaise,
+          dueDate: invoices.dueDate,
+          residentName: residents.fullName,
+          residentUserId: residents.userId,
+          email: residents.email,
+          onboardingToken: residents.onboardingToken,
+          onboardingStatus: residents.onboardingStatus,
+          propertyName: properties.name,
+        })
+        .from(invoices)
+        .innerJoin(residents, eq(invoices.residentId, residents.id))
+        .innerJoin(properties, eq(invoices.propertyId, properties.id))
+        .where(inArray(invoices.id, result.createdInvoiceIds));
+
+      const cleanBase = baseUrl.replace(/\/$/, "");
+      await runInBatches(invRows, 5, async (row) => {
+        const duePaise = Math.max(0, row.totalPaise - row.paidPaise);
+        if (!row.email || duePaise <= 0) return;
+        const actionUrl = row.residentUserId
+          ? `${cleanBase}/portal`
+          : row.onboardingToken && row.onboardingStatus !== "VERIFIED"
+            ? `${cleanBase}/onboarding/${row.onboardingToken}`
+            : `${cleanBase}/portal`;
+        const emailRes = await sendRentDueEmail({
+          to: row.email,
+          fullName: row.residentName,
+          propertyName: row.propertyName,
+          invoiceNumber: row.invoiceNumber,
+          cycleKey: row.cycleKey,
+          dueAmountFormatted: formatINR(duePaise),
+          dueDateFormatted: formatDateIN(row.dueDate),
+          actionUrl,
+          isOverdue: false,
+        }).catch(() => ({ sent: false }));
+        if (emailRes.sent) emailSentCount++;
+      });
+    }
+
+    return NextResponse.json(
+      { ...result, whatsappSummary, emailSentCount },
+      { status: 201 }
+    );
   } catch (error) {
     return handleApiError(error);
   }

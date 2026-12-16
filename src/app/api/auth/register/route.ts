@@ -1,11 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
-import {
-  createUserSession,
-  SESSION_COOKIE_NAME,
-} from "@/lib/auth/session";
+import { enforceRateLimit, extractClientIp } from "@/lib/auth/rate-limit";
+import { getEnv } from "@/lib/env";
 import { handleApiError } from "@/lib/errors";
+import { sendVerificationEmail } from "@/lib/notifications/email";
 import { registerOrganizationWithOwner } from "@/lib/services/organization";
 
 const registerSchema = z.object({
@@ -31,28 +30,62 @@ const registerSchema = z.object({
     .optional(),
 });
 
+function resolveAppOrigin(request: Request): string {
+  const configured = getEnv().NEXT_PUBLIC_APP_URL;
+  const host = request.headers.get("host") ?? "";
+  const requestOrigin = request.url.startsWith("http")
+    ? new URL(request.url).origin
+    : configured;
+
+  if (
+    configured &&
+    (!configured.includes("localhost") ||
+      host.includes("localhost") ||
+      host.includes("127.0.0.1"))
+  ) {
+    return configured.replace(/\/+$/, "");
+  }
+  return requestOrigin.replace(/\/+$/, "");
+}
+
 export async function POST(request: Request) {
   try {
+    const clientIp = extractClientIp(request);
+    await enforceRateLimit(db, {
+      action: "register:ip",
+      identifier: clientIp,
+      limit: 5,
+      windowMs: 60 * 60 * 1000,
+      message: "Too many organization registrations from this IP. Please try again in an hour.",
+    });
+
     const body = registerSchema.parse(await request.json());
     const result = await registerOrganizationWithOwner(db, body);
-    const { token } = await createUserSession(result.owner.id);
 
-    const response = NextResponse.json(
+    const verificationUrl = `${resolveAppOrigin(request)}/verify-email?token=${encodeURIComponent(
+      result.verificationToken
+    )}`;
+
+    const emailResult = await sendVerificationEmail({
+      to: result.owner.email,
+      fullName: result.owner.fullName,
+      verificationUrl,
+    });
+
+    return NextResponse.json(
       {
         ok: true,
+        requiresEmailVerification: true,
+        email: result.owner.email,
         organizationId: result.org.id,
         propertyId: result.property.id,
+        emailDeliveryProvider: emailResult.provider,
+        ...(process.env.NODE_ENV !== "production"
+          ? { devVerificationUrl: verificationUrl }
+          : {}),
       },
       { status: 201 }
     );
-    response.cookies.set(SESSION_COOKIE_NAME, token, {
-      httpOnly: true,
-      sameSite: "lax",
-      path: "/",
-      secure: process.env.NODE_ENV === "production",
-      maxAge: 60 * 60 * 24 * 7,
-    });
-    return response;
   } catch (error) {
     return handleApiError(error);
   }

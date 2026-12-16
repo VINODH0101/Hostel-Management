@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { desc, eq } from "drizzle-orm";
+import { desc, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import {
   announcements,
@@ -18,6 +18,7 @@ import {
 } from "@/db/schema";
 import { requireAuth } from "@/lib/auth/session";
 import { handleApiError, NotFoundError } from "@/lib/errors";
+import { resolvePaymentGatewayCapabilities } from "@/lib/payments/gateway";
 import { getResidentLedgerSummary } from "@/lib/services/finance";
 
 export async function GET() {
@@ -104,16 +105,20 @@ export async function GET() {
         .limit(10),
     ]);
 
+    const checkoutIds = checkouts.map((c) => c.id);
     const deductions =
-      checkouts.length > 0
+      checkoutIds.length > 0
         ? await db
             .select()
             .from(depositDeductions)
-            .where(eq(depositDeductions.checkoutNoticeId, checkouts[0]!.id))
+            .where(inArray(depositDeductions.checkoutNoticeId, checkoutIds))
         : [];
 
+    const safeResident = { ...resident } as Record<string, unknown>;
+    delete safeResident.onboardingToken;
+
     return NextResponse.json({
-      resident,
+      resident: safeResident,
       property,
       stays: residentStays,
       ledger,
@@ -125,6 +130,7 @@ export async function GET() {
       checkouts,
       deductions,
       announcements: notices,
+      gatewayCapabilities: resolvePaymentGatewayCapabilities(),
     });
   } catch (error) {
     return handleApiError(error);

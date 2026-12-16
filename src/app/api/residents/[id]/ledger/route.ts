@@ -4,15 +4,17 @@ import { db } from "@/db";
 import { residents } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { ForbiddenError, handleApiError, NotFoundError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import { getResidentLedgerSummary } from "@/lib/services/finance";
 
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
     const ctx = await requireAuth();
     const { id } = await context.params;
+    const { page, limit, offset } = parsePagination(new URL(request.url), 50, 100);
 
     const [resident] = await db
       .select()
@@ -37,7 +39,16 @@ export async function GET(
       resident.organizationId,
       resident.id
     );
-    return NextResponse.json({ resident, ...summary });
+    const { onboardingToken: _hiddenToken, ...safeResident } = resident;
+    void _hiddenToken;
+    const pagedEntries = summary.entries.slice(offset, offset + limit);
+
+    return NextResponse.json({
+      resident: safeResident,
+      ...summary,
+      entries: pagedEntries,
+      pagination: buildPaginationMeta(page, limit, summary.entries.length),
+    });
   } catch (error) {
     return handleApiError(error);
   }

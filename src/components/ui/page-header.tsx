@@ -21,13 +21,13 @@ export function PageHeader({
         className
       )}
     >
-      <div className="space-y-1 min-w-0">
+      <div className="space-y-1.5 min-w-0">
         {eyebrow && (
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-primary">
+          <p className="inline-flex items-center rounded-full border border-primary/15 bg-primary/8 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-primary">
             {eyebrow}
           </p>
         )}
-        <h1 className="text-2xl sm:text-[1.75rem] font-semibold tracking-tight text-foreground leading-tight">
+        <h1 className="text-2xl sm:text-[1.85rem] font-bold tracking-tight text-foreground leading-tight">
           {title}
         </h1>
         {description && (

@@ -1,7 +1,11 @@
 "use client";
 
 import * as React from "react";
-import { Archive, Building2, Check, Layers, Plus, Sparkles } from "lucide-react";
+import { Archive, Building2, Check, Layers, Plus, Settings2, Sparkles } from "lucide-react";
+import {
+  ActionFeedback,
+  type FeedbackState,
+} from "@/components/ui/action-feedback";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -23,11 +27,16 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageHeader } from "@/components/ui/page-header";
+import {
+  PaginationControls,
+  usePagination,
+} from "@/components/ui/pagination-controls";
 import { ReasonDialog } from "@/components/ui/reason-dialog";
 import { Select } from "@/components/ui/select";
 import { CardGridSkeleton } from "@/components/ui/skeleton";
 import { StatCard } from "@/components/ui/stat-card";
 import { useToast } from "@/components/ui/toast";
+import { formatApiErrorMessage, readJsonSafe, toErrorMessage } from "@/lib/http";
 
 type PropertyRow = {
   id: string;
@@ -38,6 +47,7 @@ type PropertyRow = {
   state: string;
   noticePeriodDays: number;
   makerCheckerThresholdPaise: number;
+  lateFeePaise: number;
   enabledModules: Record<string, boolean>;
   occupancy: {
     physicalCapacity: number;
@@ -65,8 +75,27 @@ export default function PropertiesPage() {
   const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const [createError, setCreateError] = React.useState<string | null>(null);
+  const [policyError, setPolicyError] = React.useState<string | null>(null);
+  const [propertiesFeedback, setPropertiesFeedback] =
+    React.useState<FeedbackState>(null);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [archiveTarget, setArchiveTarget] = React.useState<PropertyRow | null>(null);
+  const [policyTarget, setPolicyTarget] = React.useState<PropertyRow | null>(null);
+  const [policyNoticeDays, setPolicyNoticeDays] = React.useState("30");
+  const [policyLateFeeRupees, setPolicyLateFeeRupees] = React.useState("0");
+  const [policyThresholdRupees, setPolicyThresholdRupees] = React.useState("1000");
+  const [policyReason, setPolicyReason] = React.useState("");
+  const [thresholdApprovals, setThresholdApprovals] = React.useState<
+    Array<{
+      id: string;
+      requestType: string;
+      targetEntityId: string;
+      amountPaise: number;
+      status: string;
+      consumedAt?: string | null;
+    }>
+  >([]);
 
   const [form, setForm] = React.useState({
     name: "",
@@ -80,9 +109,24 @@ export default function PropertiesPage() {
 
   const load = React.useCallback(async () => {
     try {
-      const res = await fetch("/api/properties");
-      const json = await res.json();
-      setProperties(json.properties ?? []);
+      const [res, appRes] = await Promise.all([
+        fetch("/api/properties"),
+        fetch("/api/approvals"),
+      ]);
+      const json = await readJsonSafe<{ properties?: PropertyRow[] }>(res);
+      if (json) setProperties(json.properties ?? []);
+      if (appRes.ok) {
+        const appJson = await readJsonSafe<{ approvals?: typeof thresholdApprovals }>(appRes);
+        if (appJson) {
+          setThresholdApprovals(
+            (appJson.approvals ?? []).filter(
+              (a) => a.requestType === "THRESHOLD_CHANGE" && !a.consumedAt
+            )
+          );
+        }
+      }
+    } catch (err) {
+      setError(toErrorMessage(err, "Failed to load properties"));
     } finally {
       setLoading(false);
     }
@@ -90,10 +134,27 @@ export default function PropertiesPage() {
 
   React.useEffect(() => {
     let active = true;
-    fetch("/api/properties")
-      .then((res) => res.json())
-      .then((json) => {
-        if (active) setProperties(json.properties ?? []);
+    Promise.all([fetch("/api/properties"), fetch("/api/approvals")])
+      .then(async ([res, appRes]) => {
+        if (!active) return;
+        const [json, appJson] = await Promise.all([
+          readJsonSafe<{ properties?: PropertyRow[] }>(res),
+          appRes.ok
+            ? readJsonSafe<{ approvals?: typeof thresholdApprovals }>(appRes)
+            : Promise.resolve(null),
+        ]);
+        if (!active) return;
+        if (json) setProperties(json.properties ?? []);
+        if (appJson) {
+          setThresholdApprovals(
+            (appJson.approvals ?? []).filter(
+              (a) => a.requestType === "THRESHOLD_CHANGE" && !a.consumedAt
+            )
+          );
+        }
+      })
+      .catch(() => {
+        if (active) setError("Unable to load properties right now.");
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -106,18 +167,20 @@ export default function PropertiesPage() {
   async function createProp(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
-    setError(null);
+    setCreateError(null);
+    setPropertiesFeedback(null);
     try {
       const res = await fetch("/api/properties", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(form),
       });
-      const json = await res.json();
+      const json = await readJsonSafe<{ property?: { name: string } }>(res);
       if (!res.ok) {
-        setError(json.error?.message ?? "Failed to create property");
+        setCreateError(formatApiErrorMessage(json, "Failed to create property"));
         return;
       }
+      const createdName = json?.property?.name ?? form.name;
       setForm({
         name: "",
         code: "",
@@ -127,57 +190,161 @@ export default function PropertiesPage() {
         state: "",
         noticePeriodDays: 30,
       });
+      setPropertiesFeedback({
+        type: "success",
+        text: `Property ${createdName} added to your portfolio.`,
+      });
       toast({
         variant: "success",
-        title: `Property ${json.property.name} created`,
+        title: `Property ${json?.property?.name ?? ""} created`,
       });
       setCreateOpen(false);
       await load();
+    } catch (err) {
+      setCreateError(toErrorMessage(err, "Failed to create property"));
     } finally {
       setSaving(false);
     }
   }
 
   async function toggleModule(prop: PropertyRow, key: string) {
-    setError(null);
+    setPropertiesFeedback(null);
     const nextVal = !prop.enabledModules[key];
-    const res = await fetch(`/api/properties/${prop.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        enabledModules: { [key]: nextVal },
-      }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      setError(json.error?.message ?? "Failed to update module");
-      return;
+    try {
+      const res = await fetch(`/api/properties/${prop.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabledModules: { [key]: nextVal },
+        }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Failed to update module");
+        setPropertiesFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Module update failed", description: msg });
+        return;
+      }
+      const okMsg = `${prop.name} · ${MODULE_LABELS[key] ?? key}: ${nextVal ? "Enabled" : "Disabled"}.`;
+      setPropertiesFeedback({ type: "info", text: okMsg });
+      toast({
+        variant: "info",
+        title: `${MODULE_LABELS[key] ?? key}: ${nextVal ? "Enabled" : "Disabled"}`,
+      });
+      await load();
+    } catch (err) {
+      const msg = toErrorMessage(err, "Failed to update module");
+      setPropertiesFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Module update failed", description: msg });
     }
-    toast({
-      variant: "info",
-      title: `${MODULE_LABELS[key] ?? key}: ${nextVal ? "Enabled" : "Disabled"}`,
-    });
-    await load();
+  }
+
+  function openPolicyModal(prop: PropertyRow) {
+    const readyApproval = thresholdApprovals.find(
+      (a) => a.targetEntityId === prop.id && a.status === "APPROVED"
+    );
+    setPolicyError(null);
+    setPolicyTarget(prop);
+    setPolicyNoticeDays(String(prop.noticePeriodDays));
+    setPolicyLateFeeRupees(String(Math.round((prop.lateFeePaise ?? 0) / 100)));
+    setPolicyThresholdRupees(
+      String(
+        Math.round(
+          (readyApproval ? readyApproval.amountPaise : prop.makerCheckerThresholdPaise) / 100
+        )
+      )
+    );
+    setPolicyReason("");
+  }
+
+  async function savePolicies(e: React.FormEvent) {
+    e.preventDefault();
+    if (!policyTarget) return;
+    setSaving(true);
+    setPolicyError(null);
+    setPropertiesFeedback(null);
+    try {
+      const nextThresholdPaise = Math.round(Number(policyThresholdRupees || "0") * 100);
+      const matchingApproval = thresholdApprovals.find(
+        (a) =>
+          a.targetEntityId === policyTarget.id &&
+          a.status === "APPROVED" &&
+          a.amountPaise === nextThresholdPaise
+      );
+      const payload: Record<string, unknown> = {
+        noticePeriodDays: Number(policyNoticeDays),
+        lateFeePaise: Math.round(Number(policyLateFeeRupees || "0") * 100),
+        makerCheckerThresholdPaise: nextThresholdPaise,
+        reason: policyReason.trim() || undefined,
+        ...(matchingApproval ? { approvalRequestId: matchingApproval.id } : {}),
+      };
+      const res = await fetch(`/api/properties/${policyTarget.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = await readJsonSafe<{ pendingApproval?: boolean }>(res);
+      if (!res.ok) {
+        setPolicyError(formatApiErrorMessage(json, "Could not save property policies"));
+        return;
+      }
+      if (json?.pendingApproval) {
+        const msg = `Raising the approval threshold for ${policyTarget.name} to INR ${Number(
+          policyThresholdRupees || "0"
+        ).toLocaleString("en-IN")} requires a second approver. Request queued in Finance → Expenses & Approvals.`;
+        setPropertiesFeedback({ type: "info", text: msg });
+        toast({
+          variant: "info",
+          title: "Threshold change awaiting secondary approval",
+          description: msg,
+        });
+        setPolicyTarget(null);
+        await load();
+        return;
+      }
+      setPropertiesFeedback({
+        type: "success",
+        text: `Updated policies for ${policyTarget.name}.`,
+      });
+      toast({ variant: "success", title: "Property policies updated" });
+      setPolicyTarget(null);
+      await load();
+    } catch (err) {
+      setPolicyError(toErrorMessage(err, "Could not save property policies"));
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function archiveProp(propId: string, reason: string) {
-    setError(null);
-    const res = await fetch(`/api/properties/${propId}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reason }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      setError(json.error?.message ?? "Could not archive property");
-      return;
+    setPropertiesFeedback(null);
+    try {
+      const res = await fetch(`/api/properties/${propId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Could not archive property");
+        setPropertiesFeedback({ type: "error", text: msg });
+        throw new Error(msg);
+      }
+      setPropertiesFeedback({
+        type: "success",
+        text: "Property archived. Historical ledger, stays, and audit logs remain preserved.",
+      });
+      toast({
+        variant: "success",
+        title: "Property archived",
+        description: "Historical ledger, stays, and audit logs remain preserved.",
+      });
+      await load();
+    } catch (err) {
+      const msg = toErrorMessage(err, "Could not archive property");
+      setPropertiesFeedback({ type: "error", text: msg });
+      throw err instanceof Error ? err : new Error(msg);
     }
-    toast({
-      variant: "success",
-      title: "Property archived",
-      description: "Historical ledger, stays, and audit logs remain preserved.",
-    });
-    await load();
   }
 
   const totalSellable = properties.reduce(
@@ -193,6 +360,8 @@ export default function PropertiesPage() {
     0,
   );
 
+  const propertiesPager = usePagination(properties, 6);
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -200,7 +369,12 @@ export default function PropertiesPage() {
         title="Properties & Settings"
         description="Choose how each property runs and turn optional features on or off."
         actions={
-          <Button onClick={() => setCreateOpen(true)}>
+          <Button
+            onClick={() => {
+              setCreateError(null);
+              setCreateOpen(true);
+            }}
+          >
             <Plus className="h-4 w-4" /> Add Property
           </Button>
         }
@@ -244,14 +418,24 @@ export default function PropertiesPage() {
           title="No properties yet"
           description="Create your first PG, co-living, or institutional hostel property to set up floors, rooms, and features."
           action={
-            <Button onClick={() => setCreateOpen(true)}>
+            <Button
+              onClick={() => {
+                setCreateError(null);
+                setCreateOpen(true);
+              }}
+            >
               <Plus className="h-4 w-4" /> Add First Property
             </Button>
           }
         />
       ) : (
+        <>
+        <ActionFeedback
+          feedback={propertiesFeedback}
+          onDismiss={() => setPropertiesFeedback(null)}
+        />
         <div className="grid md:grid-cols-2 gap-4">
-          {properties.map((prop) => {
+          {propertiesPager.pagedItems.map((prop) => {
             const occPct =
               prop.occupancy.sellableCapacity > 0
                 ? Math.round(
@@ -363,29 +547,59 @@ export default function PropertiesPage() {
                     </div>
                   </div>
 
-                  <div className="pt-3 border-t flex items-center justify-between gap-2">
+                  <div className="pt-3 border-t flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs text-muted-foreground">
-                      Maker-checker threshold:{" "}
+                      Threshold:{" "}
                       <span className="font-medium text-foreground tabular-nums">
                         INR {(prop.makerCheckerThresholdPaise / 100).toLocaleString("en-IN")}
                       </span>
+                      {" · "}Late fee:{" "}
+                      <span className="font-medium text-foreground tabular-nums">
+                        INR {((prop.lateFeePaise ?? 0) / 100).toLocaleString("en-IN")}
+                      </span>
                     </span>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setArchiveTarget(prop)}
-                    >
-                      <Archive className="h-3.5 w-3.5" /> Archive
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => openPolicyModal(prop)}
+                      >
+                        <Settings2 className="h-3.5 w-3.5" /> Edit Policies
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setArchiveTarget(prop)}
+                      >
+                        <Archive className="h-3.5 w-3.5" /> Archive
+                      </Button>
+                    </div>
                   </div>
                 </CardContent>
               </Card>
             );
           })}
         </div>
+        <PaginationControls
+          page={propertiesPager.page}
+          totalPages={propertiesPager.totalPages}
+          totalItems={propertiesPager.totalItems}
+          pageSize={propertiesPager.pageSize}
+          onPageChange={propertiesPager.setPage}
+          onPageSizeChange={propertiesPager.setPageSize}
+          pageSizeOptions={[4, 6, 12, 24]}
+          itemLabel="properties"
+        />
+        </>
       )}
 
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog
+        open={createOpen}
+        onOpenChange={(open) => {
+          setCreateOpen(open);
+          if (!open) setCreateError(null);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -397,6 +611,11 @@ export default function PropertiesPage() {
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={createProp} className="grid sm:grid-cols-2 gap-3.5 pt-2">
+            {createError && (
+              <div className="sm:col-span-2">
+                <Alert variant="destructive">{createError}</Alert>
+              </div>
+            )}
             <div className="space-y-1.5 sm:col-span-2">
               <Label htmlFor="p-name">Property Name</Label>
               <Input
@@ -471,6 +690,111 @@ export default function PropertiesPage() {
               </Button>
               <Button type="submit" isLoading={saving}>
                 Create Property
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(policyTarget)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setPolicyTarget(null);
+            setPolicyError(null);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Settings2 className="h-4 w-4 text-primary" />
+              Edit Policies · {policyTarget?.name}
+            </DialogTitle>
+            <DialogDescription>
+              Increasing the manager approval threshold requires confirmation from a second approver.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={savePolicies} className="space-y-3 pt-2">
+            {policyError && <Alert variant="destructive">{policyError}</Alert>}
+            <div className="grid sm:grid-cols-3 gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="pol-notice">Notice Period (Days)</Label>
+                <Input
+                  id="pol-notice"
+                  type="number"
+                  min={0}
+                  max={180}
+                  required
+                  value={policyNoticeDays}
+                  onChange={(e) => setPolicyNoticeDays(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="pol-late">Late Fee (INR)</Label>
+                <Input
+                  id="pol-late"
+                  type="number"
+                  min={0}
+                  max={10000}
+                  required
+                  value={policyLateFeeRupees}
+                  onChange={(e) => setPolicyLateFeeRupees(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="pol-thresh">Approval Threshold (INR)</Label>
+                <Input
+                  id="pol-thresh"
+                  type="number"
+                  min={0}
+                  max={50000}
+                  required
+                  value={policyThresholdRupees}
+                  onChange={(e) => setPolicyThresholdRupees(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="pol-reason">Change Reason (Activity Log)</Label>
+              <Input
+                id="pol-reason"
+                placeholder="Reason for updating property policy or threshold"
+                value={policyReason}
+                onChange={(e) => setPolicyReason(e.target.value)}
+              />
+            </div>
+            {policyTarget && (() => {
+              const readyApproval = thresholdApprovals.find(
+                (a) => a.targetEntityId === policyTarget.id && a.status === "APPROVED"
+              );
+              const pendingApproval = thresholdApprovals.find(
+                (a) => a.targetEntityId === policyTarget.id && a.status === "PENDING"
+              );
+              if (readyApproval) {
+                return (
+                  <Alert>
+                    Secondary approval granted to raise threshold to INR{" "}
+                    {(readyApproval.amountPaise / 100).toLocaleString("en-IN")}. Click Save Policy Changes to apply it.
+                  </Alert>
+                );
+              }
+              if (pendingApproval) {
+                return (
+                  <Alert>
+                    A request to raise threshold to INR{" "}
+                    {(pendingApproval.amountPaise / 100).toLocaleString("en-IN")} is awaiting secondary approval in Finance → Expenses &amp; Approvals.
+                  </Alert>
+                );
+              }
+              return null;
+            })()}
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="outline" onClick={() => setPolicyTarget(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" isLoading={saving}>
+                Save Policy Changes
               </Button>
             </div>
           </form>

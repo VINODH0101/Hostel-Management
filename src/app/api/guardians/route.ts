@@ -1,70 +1,91 @@
 import { NextResponse } from "next/server";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, count, eq, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { guardianLinks, residents, users } from "@/db/schema";
 import { requireAuth } from "@/lib/auth/session";
 import { handleApiError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import {
   linkGuardianToResident,
   revokeGuardianLink,
 } from "@/lib/services/institutional";
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const ctx = await requireAuth();
+    const { page, limit, offset } = parsePagination(new URL(request.url), 50, 100);
 
     if (ctx.activeRole === "PARENT_GUARDIAN") {
-      const links = await db
+      // Enforce adult consent rule on permitted wards directly in query
+      const whereClause = and(
+        eq(guardianLinks.guardianUserId, ctx.userId),
+        eq(guardianLinks.isVerified, true),
+        isNull(guardianLinks.revokedAt),
+        or(eq(residents.isMinor, true), eq(guardianLinks.adultConsentGranted, true))
+      );
+
+      const [[totalRow], permittedWards] = await Promise.all([
+        db
+          .select({ value: count() })
+          .from(guardianLinks)
+          .innerJoin(residents, eq(guardianLinks.residentId, residents.id))
+          .where(whereClause),
+        db
+          .select({
+            linkId: guardianLinks.id,
+            residentId: residents.id,
+            residentName: residents.fullName,
+            isMinor: residents.isMinor,
+            adultConsentGranted: guardianLinks.adultConsentGranted,
+            isVerified: guardianLinks.isVerified,
+            canApproveLeave: guardianLinks.canApproveLeave,
+            relationship: guardianLinks.relationship,
+          })
+          .from(guardianLinks)
+          .innerJoin(residents, eq(guardianLinks.residentId, residents.id))
+          .where(whereClause)
+          .limit(limit)
+          .offset(offset),
+      ]);
+
+      return NextResponse.json({
+        wards: permittedWards,
+        pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
+      });
+    }
+
+    const whereClause = ctx.organizationId
+      ? eq(guardianLinks.organizationId, ctx.organizationId)
+      : eq(guardianLinks.guardianUserId, ctx.userId);
+
+    const [[totalRow], links] = await Promise.all([
+      db.select({ value: count() }).from(guardianLinks).where(whereClause),
+      db
         .select({
           linkId: guardianLinks.id,
           residentId: residents.id,
           residentName: residents.fullName,
-          isMinor: residents.isMinor,
-          adultConsentGranted: guardianLinks.adultConsentGranted,
-          isVerified: guardianLinks.isVerified,
-          canApproveLeave: guardianLinks.canApproveLeave,
+          guardianUserId: users.id,
+          guardianName: users.fullName,
+          guardianEmail: users.email,
           relationship: guardianLinks.relationship,
+          isVerified: guardianLinks.isVerified,
+          adultConsentGranted: guardianLinks.adultConsentGranted,
+          revokedAt: guardianLinks.revokedAt,
         })
         .from(guardianLinks)
         .innerJoin(residents, eq(guardianLinks.residentId, residents.id))
-        .where(
-          and(
-            eq(guardianLinks.guardianUserId, ctx.userId),
-            eq(guardianLinks.isVerified, true),
-            isNull(guardianLinks.revokedAt)
-          )
-        );
-      // Enforce adult consent rule on returned wards
-      const permittedWards = links.filter(
-        (w) => w.isMinor || w.adultConsentGranted
-      );
-      return NextResponse.json({ wards: permittedWards });
-    }
+        .innerJoin(users, eq(guardianLinks.guardianUserId, users.id))
+        .where(whereClause)
+        .limit(limit)
+        .offset(offset),
+    ]);
 
-    const links = await db
-      .select({
-        linkId: guardianLinks.id,
-        residentId: residents.id,
-        residentName: residents.fullName,
-        guardianUserId: users.id,
-        guardianName: users.fullName,
-        guardianEmail: users.email,
-        relationship: guardianLinks.relationship,
-        isVerified: guardianLinks.isVerified,
-        adultConsentGranted: guardianLinks.adultConsentGranted,
-        revokedAt: guardianLinks.revokedAt,
-      })
-      .from(guardianLinks)
-      .innerJoin(residents, eq(guardianLinks.residentId, residents.id))
-      .innerJoin(users, eq(guardianLinks.guardianUserId, users.id))
-      .where(
-        ctx.organizationId
-          ? eq(guardianLinks.organizationId, ctx.organizationId)
-          : eq(guardianLinks.guardianUserId, ctx.userId)
-      );
-
-    return NextResponse.json({ links });
+    return NextResponse.json({
+      links,
+      pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
+    });
   } catch (error) {
     return handleApiError(error);
   }

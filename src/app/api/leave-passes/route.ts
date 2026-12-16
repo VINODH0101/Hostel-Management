@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { guardianLinks, leavePasses, residents } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { AppError, handleApiError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import { applyForLeavePass } from "@/lib/services/institutional";
 
 export async function GET(request: Request) {
@@ -12,6 +13,7 @@ export async function GET(request: Request) {
     const ctx = await requireAuth();
     const url = new URL(request.url);
     const propertyId = ctx.propertyId ?? url.searchParams.get("propertyId");
+    const { page, limit, offset } = parsePagination(url, 50, 100);
 
     if (ctx.activeRole === "RESIDENT") {
       const [resident] = await db
@@ -19,28 +21,58 @@ export async function GET(request: Request) {
         .from(residents)
         .where(eq(residents.userId, ctx.userId))
         .limit(1);
-      if (!resident) return NextResponse.json({ leavePasses: [] });
+      if (!resident) {
+        return NextResponse.json({
+          leavePasses: [],
+          pagination: buildPaginationMeta(page, limit, 0),
+        });
+      }
+      const whereClause = eq(leavePasses.residentId, resident.id);
+      const [totalRow] = await db
+        .select({ value: count() })
+        .from(leavePasses)
+        .where(whereClause);
       const passes = await db
         .select()
         .from(leavePasses)
-        .where(eq(leavePasses.residentId, resident.id))
-        .orderBy(desc(leavePasses.createdAt));
-      return NextResponse.json({ leavePasses: passes });
+        .where(whereClause)
+        .orderBy(desc(leavePasses.createdAt))
+        .limit(limit)
+        .offset(offset);
+      return NextResponse.json({
+        leavePasses: passes,
+        pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
+      });
     }
 
     if (ctx.activeRole === "PARENT_GUARDIAN") {
       const links = await db
-        .select()
+        .select({ residentId: guardianLinks.residentId })
         .from(guardianLinks)
+        .innerJoin(residents, eq(guardianLinks.residentId, residents.id))
         .where(
           and(
             eq(guardianLinks.guardianUserId, ctx.userId),
             eq(guardianLinks.isVerified, true),
-            isNull(guardianLinks.revokedAt)
+            isNull(guardianLinks.revokedAt),
+            or(
+              eq(residents.isMinor, true),
+              eq(guardianLinks.adultConsentGranted, true)
+            )
           )
         );
       const wardIds = links.map((l) => l.residentId);
-      if (wardIds.length === 0) return NextResponse.json({ leavePasses: [] });
+      if (wardIds.length === 0) {
+        return NextResponse.json({
+          leavePasses: [],
+          pagination: buildPaginationMeta(page, limit, 0),
+        });
+      }
+      const whereClause = inArray(leavePasses.residentId, wardIds);
+      const [totalRow] = await db
+        .select({ value: count() })
+        .from(leavePasses)
+        .where(whereClause);
       const passes = await db
         .select({
           id: leavePasses.id,
@@ -55,9 +87,14 @@ export async function GET(request: Request) {
         })
         .from(leavePasses)
         .innerJoin(residents, eq(leavePasses.residentId, residents.id))
-        .where(inArray(leavePasses.residentId, wardIds))
-        .orderBy(desc(leavePasses.createdAt));
-      return NextResponse.json({ leavePasses: passes });
+        .where(whereClause)
+        .orderBy(desc(leavePasses.createdAt))
+        .limit(limit)
+        .offset(offset);
+      return NextResponse.json({
+        leavePasses: passes,
+        pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
+      });
     }
 
     requirePermission(ctx, "leave:approve_warden", {
@@ -65,6 +102,18 @@ export async function GET(request: Request) {
       propertyId,
     });
     if (!ctx.organizationId) throw new AppError("Organization required", 400);
+
+    const whereClause = propertyId
+      ? and(
+          eq(leavePasses.organizationId, ctx.organizationId),
+          eq(leavePasses.propertyId, propertyId)
+        )
+      : eq(leavePasses.organizationId, ctx.organizationId);
+
+    const [totalRow] = await db
+      .select({ value: count() })
+      .from(leavePasses)
+      .where(whereClause);
 
     const passes = await db
       .select({
@@ -86,17 +135,15 @@ export async function GET(request: Request) {
       })
       .from(leavePasses)
       .innerJoin(residents, eq(leavePasses.residentId, residents.id))
-      .where(
-        propertyId
-          ? and(
-              eq(leavePasses.organizationId, ctx.organizationId),
-              eq(leavePasses.propertyId, propertyId)
-            )
-          : eq(leavePasses.organizationId, ctx.organizationId)
-      )
-      .orderBy(desc(leavePasses.createdAt));
+      .where(whereClause)
+      .orderBy(desc(leavePasses.createdAt))
+      .limit(limit)
+      .offset(offset);
 
-    return NextResponse.json({ leavePasses: passes });
+    return NextResponse.json({
+      leavePasses: passes,
+      pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
+    });
   } catch (error) {
     return handleApiError(error);
   }

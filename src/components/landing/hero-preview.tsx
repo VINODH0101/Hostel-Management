@@ -54,7 +54,11 @@ const MODES = [
   },
 ] as const;
 
-export function HeroPreview() {
+export function HeroPreview({
+  demoHref = "/login",
+}: {
+  demoHref?: string;
+}) {
   const [activeId, setActiveId] = React.useState<(typeof MODES)[number]["id"]>("pg");
   const mode = MODES.find((m) => m.id === activeId) ?? MODES[0];
 
@@ -102,14 +106,14 @@ export function HeroPreview() {
           {mode.cards.map((c) => {
             const bgClass =
               c.status === "occupied"
-                ? "bg-[var(--status-occupied-bg)]/45 border-blue-200/60 dark:border-blue-900/50"
+                ? "bg-[var(--status-occupied-bg)]/60 border-indigo-200/70 dark:border-indigo-800/60"
                 : c.status === "vacant"
-                  ? "bg-[var(--status-vacant-bg)]/45 border-green-200/60 dark:border-green-900/50"
+                  ? "bg-[var(--status-vacant-bg)]/60 border-emerald-200/70 dark:border-emerald-800/60"
                   : c.status === "reserved"
-                    ? "bg-[var(--status-reserved-bg)]/45 border-amber-200/60 dark:border-amber-900/50"
+                    ? "bg-[var(--status-reserved-bg)]/60 border-amber-200/70 dark:border-amber-800/60"
                     : c.status === "cleaning"
-                      ? "bg-[var(--status-cleaning-bg)]/45 border-purple-200/60 dark:border-purple-900/50"
-                      : "bg-[var(--status-maintenance-bg)]/45 border-red-200/60 dark:border-red-900/50";
+                      ? "bg-[var(--status-cleaning-bg)]/60 border-violet-200/70 dark:border-violet-800/60"
+                      : "bg-[var(--status-maintenance-bg)]/60 border-rose-200/70 dark:border-rose-800/60";
             const fgClass =
               c.status === "occupied"
                 ? "text-[var(--status-occupied-fg)]"
@@ -141,7 +145,7 @@ export function HeroPreview() {
         <div className="rounded-xl border bg-muted/35 p-3 space-y-1.5 text-xs">
           <div className="flex items-center justify-between">
             <span className="font-semibold flex items-center gap-1.5">
-              <CheckCircle2 className="h-3.5 w-3.5 text-green-600" />
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
               {mode.footerLeft}
             </span>
             <span className="font-bold text-primary tabular-nums">{mode.footerRight}</span>
@@ -161,7 +165,7 @@ export function HeroPreview() {
             )}
             Rules enforced automatically with activity history
           </span>
-          <Link href="/login" className="text-primary font-semibold hover:underline">
+          <Link href={demoHref} className="text-primary font-semibold hover:underline">
             Open Live Demo &rarr;
           </Link>
         </div>

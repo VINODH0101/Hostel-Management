@@ -3,6 +3,10 @@
 import * as React from "react";
 import { ArrowRightLeft, BedDouble, Plus, Search } from "lucide-react";
 import { BedStatusBadge } from "@/components/status-badge";
+import {
+  ActionFeedback,
+  type FeedbackState,
+} from "@/components/ui/action-feedback";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -23,9 +27,14 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageHeader } from "@/components/ui/page-header";
+import {
+  PaginationControls,
+  usePagination,
+} from "@/components/ui/pagination-controls";
 import { Select } from "@/components/ui/select";
 import { CardGridSkeleton } from "@/components/ui/skeleton";
 import { useToast } from "@/components/ui/toast";
+import { formatApiErrorMessage, readJsonSafe, toErrorMessage } from "@/lib/http";
 import { formatINR, rupeesToPaise } from "@/lib/money";
 
 type RoomData = {
@@ -80,7 +89,11 @@ export default function RoomsAndBedsPage() {
   const [statusFilter, setStatusFilter] = React.useState("ALL");
   const [roomSearch, setRoomSearch] = React.useState("");
   const [error, setError] = React.useState<string | null>(null);
+  const [boardFeedback, setBoardFeedback] = React.useState<FeedbackState>(null);
+  const [addRoomError, setAddRoomError] = React.useState<string | null>(null);
+  const [bedActionError, setBedActionError] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
+  const [busyBedId, setBusyBedId] = React.useState<string | null>(null);
 
   const [showAddRoom, setShowAddRoom] = React.useState(false);
   const [roomForm, setRoomForm] = React.useState({
@@ -103,54 +116,61 @@ export default function RoomsAndBedsPage() {
 
   const loadRooms = React.useCallback(async (pid: string) => {
     if (!pid) return;
-    const [roomRes, resRes] = await Promise.all([
-      fetch(`/api/rooms?propertyId=${encodeURIComponent(pid)}`),
-      fetch(`/api/residents?propertyId=${encodeURIComponent(pid)}`),
-    ]);
-    if (roomRes.ok) setData(await roomRes.json());
-    if (resRes.ok) setResidentsList((await resRes.json()).residents ?? []);
-    setLoading(false);
+    try {
+      const [roomRes, resRes] = await Promise.all([
+        fetch(`/api/rooms?propertyId=${encodeURIComponent(pid)}`),
+        fetch(`/api/residents?propertyId=${encodeURIComponent(pid)}&limit=100`),
+      ]);
+      const [roomJson, resJson] = await Promise.all([
+        roomRes.ok ? readJsonSafe<RoomData>(roomRes) : null,
+        resRes.ok
+          ? readJsonSafe<{ residents?: typeof residentsList }>(resRes)
+          : null,
+      ]);
+      if (roomJson) setData(roomJson);
+      if (resJson) setResidentsList(resJson.residents ?? []);
+    } catch (err) {
+      setError(toErrorMessage(err, "Unable to load rooms"));
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   React.useEffect(() => {
+    let active = true;
     (async () => {
-      const res = await fetch("/api/properties");
-      if (res.ok) {
-        const list = (await res.json()).properties ?? [];
+      try {
+        const res = await fetch("/api/properties");
+        if (!active) return;
+        const propJson = res.ok
+          ? await readJsonSafe<{ properties?: typeof properties }>(res)
+          : null;
+        const list = propJson?.properties ?? [];
         setProperties(list);
-        if (list.length > 0) setPropertyId(list[0].id);
-        else setLoading(false);
-      } else {
-        setLoading(false);
+        if (list.length > 0) {
+          const firstId = list[0]!.id;
+          setPropertyId(firstId);
+          await loadRooms(firstId);
+        } else {
+          setLoading(false);
+        }
+      } catch {
+        if (active) {
+          setError("Unable to load properties right now.");
+          setLoading(false);
+        }
       }
     })();
-  }, []);
-
-  React.useEffect(() => {
-    if (!propertyId) return;
-    let active = true;
-    Promise.all([
-      fetch(`/api/rooms?propertyId=${encodeURIComponent(propertyId)}`),
-      fetch(`/api/residents?propertyId=${encodeURIComponent(propertyId)}`),
-    ])
-      .then(async ([roomRes, resRes]) => {
-        if (!active) return;
-        if (roomRes.ok) setData(await roomRes.json());
-        if (resRes.ok) setResidentsList((await resRes.json()).residents ?? []);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
     return () => {
       active = false;
     };
-  }, [propertyId]);
+  }, [loadRooms]);
 
   async function createRoom(e: React.FormEvent) {
     e.preventDefault();
     if (!data?.buildings[0] || !data.floors[0]) return;
     setSubmitting(true);
-    setError(null);
+    setAddRoomError(null);
     try {
       const res = await fetch("/api/rooms", {
         method: "POST",
@@ -166,9 +186,12 @@ export default function RoomsAndBedsPage() {
           depositPaise: rupeesToPaise(roomForm.depositRupees),
         }),
       });
-      const json = await res.json();
+      const json = await readJsonSafe<{
+        room?: { roomNumber: string };
+        beds?: unknown[];
+      }>(res);
       if (!res.ok) {
-        setError(json.error?.message ?? "Failed to create room");
+        setAddRoomError(formatApiErrorMessage(json, "Failed to create room"));
         return;
       }
       setShowAddRoom(false);
@@ -179,49 +202,62 @@ export default function RoomsAndBedsPage() {
         monthlyRentRupees: "9000",
         depositRupees: "10000",
       });
+      const msg = `Room ${json?.room?.roomNumber ?? ""} created with ${json?.beds?.length ?? 0} bed(s).`;
+      setBoardFeedback({ type: "success", text: msg });
       toast({
         variant: "success",
-        title: `Room ${json.room.roomNumber} created`,
-        description: `${json.beds.length} bed(s) added and available to rent.`,
+        title: `Room ${json?.room?.roomNumber ?? ""} created`,
+        description: `${json?.beds?.length ?? 0} bed(s) added and available to rent.`,
       });
       await loadRooms(propertyId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Invalid inputs");
+      setAddRoomError(toErrorMessage(err, "Invalid room inputs"));
     } finally {
       setSubmitting(false);
     }
   }
 
   async function toggleBedStatus(bedId: string, nextStatus: "VACANT" | "MAINTENANCE") {
-    setError(null);
-    const res = await fetch(`/api/beds/${bedId}/status`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        status: nextStatus,
-        reason:
-          nextStatus === "MAINTENANCE"
-            ? "Blocked for maintenance"
-            : "Now available to rent",
-      }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      setError(json.error?.message ?? "Status update failed");
-      return;
+    setBoardFeedback(null);
+    setBusyBedId(bedId);
+    try {
+      const res = await fetch(`/api/beds/${bedId}/status`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: nextStatus,
+          reason:
+            nextStatus === "MAINTENANCE"
+              ? "Blocked for maintenance"
+              : "Now available to rent",
+        }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Status update failed");
+        setBoardFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Status update failed", description: msg });
+        return;
+      }
+      toast({
+        variant: "info",
+        title: `Bed marked ${nextStatus}`,
+      });
+      await loadRooms(propertyId);
+    } catch (err) {
+      const msg = toErrorMessage(err, "Status update failed");
+      setBoardFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Status update failed", description: msg });
+    } finally {
+      setBusyBedId(null);
     }
-    toast({
-      variant: "info",
-      title: `Bed marked ${nextStatus}`,
-    });
-    await loadRooms(propertyId);
   }
 
   async function submitBedAction(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedBed || !actionType) return;
     setSubmitting(true);
-    setError(null);
+    setBedActionError(null);
     try {
       if (actionType === "RESERVE") {
         const res = await fetch("/api/beds/reserve", {
@@ -233,8 +269,12 @@ export default function RoomsAndBedsPage() {
             expiresInHours: 48,
           }),
         });
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.error?.message ?? "Reserve failed");
+        const json = await readJsonSafe(res);
+        if (!res.ok) {
+          setBedActionError(formatApiErrorMessage(json, "Reserve failed"));
+          return;
+        }
+        setBoardFeedback({ type: "success", text: `Reserved bed ${selectedBed.bedCode}.` });
         toast({ variant: "success", title: `Reserved bed ${selectedBed.bedCode}` });
       } else if (actionType === "CHECKIN") {
         const hold = data?.activeHolds.find((h) => h.bedId === selectedBed.id);
@@ -249,12 +289,19 @@ export default function RoomsAndBedsPage() {
             rulesAccepted: true,
           }),
         });
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.error?.message ?? "Check-in failed");
+        const json = await readJsonSafe(res);
+        if (!res.ok) {
+          setBedActionError(formatApiErrorMessage(json, "Check-in failed"));
+          return;
+        }
+        setBoardFeedback({ type: "success", text: `Checked in to ${selectedBed.bedCode}.` });
         toast({ variant: "success", title: `Checked in to ${selectedBed.bedCode}` });
       } else if (actionType === "TRANSFER") {
         const stay = data?.activeStays.find((s) => s.bedId === selectedBed.id);
-        if (!stay) throw new Error("Active stay not found");
+        if (!stay) {
+          setBedActionError("Active stay not found for this bed.");
+          return;
+        }
         const res = await fetch(`/api/stays/${stay.stayId}/transfer`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -263,8 +310,15 @@ export default function RoomsAndBedsPage() {
             reason: transferReason,
           }),
         });
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.error?.message ?? "Transfer failed");
+        const json = await readJsonSafe(res);
+        if (!res.ok) {
+          setBedActionError(formatApiErrorMessage(json, "Transfer failed"));
+          return;
+        }
+        setBoardFeedback({
+          type: "success",
+          text: `Transfer complete from ${selectedBed.bedCode} (previous bed set to CLEANING).`,
+        });
         toast({
           variant: "success",
           title: "Bed transfer complete",
@@ -276,21 +330,36 @@ export default function RoomsAndBedsPage() {
       setSelectedBed(null);
       await loadRooms(propertyId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Operation failed");
+      setBedActionError(toErrorMessage(err, "Operation failed"));
     } finally {
       setSubmitting(false);
     }
   }
 
-  async function cancelHold(holdId: string) {
-    const res = await fetch(`/api/holds/${holdId}/cancel`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reason: "Cancelled by operator" }),
-    });
-    if (res.ok) {
+  async function cancelHold(holdId: string, bedId: string) {
+    setBoardFeedback(null);
+    setBusyBedId(bedId);
+    try {
+      const res = await fetch(`/api/holds/${holdId}/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "Cancelled by operator" }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Could not cancel hold");
+        setBoardFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Could not cancel hold", description: msg });
+        return;
+      }
       toast({ variant: "info", title: "Reservation hold cancelled" });
       await loadRooms(propertyId);
+    } catch (err) {
+      const msg = toErrorMessage(err, "Could not cancel hold");
+      setBoardFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Could not cancel hold", description: msg });
+    } finally {
+      setBusyBedId(null);
     }
   }
 
@@ -298,6 +367,27 @@ export default function RoomsAndBedsPage() {
   const holdByBed = new Map(data?.activeHolds.map((h) => [h.bedId, h]) ?? []);
   const vacantBeds = data?.beds.filter((b) => b.status === "VACANT") ?? [];
   const searchLower = roomSearch.trim().toLowerCase();
+
+  const visibleRooms = (data?.rooms ?? [])
+    .map((room) => {
+      const allRoomBeds = (data?.beds ?? []).filter((b) => b.roomId === room.id);
+      const roomBeds = allRoomBeds.filter((b) => {
+        if (statusFilter !== "ALL" && b.status !== statusFilter) return false;
+        if (!searchLower) return true;
+        const stay = stayByBed.get(b.id);
+        const hold = holdByBed.get(b.id);
+        return (
+          room.roomNumber.toLowerCase().includes(searchLower) ||
+          b.bedCode.toLowerCase().includes(searchLower) ||
+          stay?.residentName.toLowerCase().includes(searchLower) ||
+          hold?.residentName.toLowerCase().includes(searchLower)
+        );
+      });
+      return { room, roomBeds, allRoomBeds };
+    })
+    .filter((entry) => entry.roomBeds.length > 0);
+
+  const roomsPager = usePagination(visibleRooms, 9);
 
   return (
     <div className="space-y-6">
@@ -309,9 +399,14 @@ export default function RoomsAndBedsPage() {
           <>
             <Select
               aria-label="Select property"
-              className="h-9 w-56 text-xs"
+              className="h-9 w-full sm:w-60 text-xs"
               value={propertyId}
-              onChange={(e) => setPropertyId(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setLoading(true);
+                setPropertyId(nextId);
+                void loadRooms(nextId);
+              }}
             >
               {properties.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -319,7 +414,13 @@ export default function RoomsAndBedsPage() {
                 </option>
               ))}
             </Select>
-            <Button size="sm" onClick={() => setShowAddRoom(true)}>
+            <Button
+              size="sm"
+              onClick={() => {
+                setAddRoomError(null);
+                setShowAddRoom(true);
+              }}
+            >
               <Plus className="h-4 w-4" /> Add Room &amp; Beds
             </Button>
           </>
@@ -370,16 +471,21 @@ export default function RoomsAndBedsPage() {
                 )}
               </div>
               <div className="relative w-full sm:w-64">
-                <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                 <Input
                   type="search"
                   placeholder="Filter room, bed, resident..."
-                  className="pl-8 h-9 text-xs"
+                  className="pl-9 h-9 text-xs"
                   value={roomSearch}
                   onChange={(e) => setRoomSearch(e.target.value)}
                 />
               </div>
             </div>
+
+            <ActionFeedback
+              feedback={boardFeedback}
+              onDismiss={() => setBoardFeedback(null)}
+            />
 
             {data.rooms.length === 0 ? (
               <EmptyState
@@ -393,24 +499,9 @@ export default function RoomsAndBedsPage() {
                 }
               />
             ) : (
+              <>
               <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {data.rooms.map((room) => {
-                  const roomBeds = data.beds.filter((b) => {
-                    if (b.roomId !== room.id) return false;
-                    if (statusFilter !== "ALL" && b.status !== statusFilter) return false;
-                    if (!searchLower) return true;
-                    const stay = stayByBed.get(b.id);
-                    const hold = holdByBed.get(b.id);
-                    return (
-                      room.roomNumber.toLowerCase().includes(searchLower) ||
-                      b.bedCode.toLowerCase().includes(searchLower) ||
-                      stay?.residentName.toLowerCase().includes(searchLower) ||
-                      hold?.residentName.toLowerCase().includes(searchLower)
-                    );
-                  });
-                  if (roomBeds.length === 0) return null;
-
-                  const allRoomBeds = data.beds.filter((b) => b.roomId === room.id);
+                {roomsPager.pagedItems.map(({ room, roomBeds, allRoomBeds }) => {
                   const roomOccupied = allRoomBeds.filter(
                     (b) => b.status === "OCCUPIED"
                   ).length;
@@ -514,6 +605,8 @@ export default function RoomsAndBedsPage() {
                                     <Button
                                       size="sm"
                                       variant="ghost"
+                                      isLoading={busyBedId === bed.id}
+                                      disabled={Boolean(busyBedId)}
                                       onClick={() =>
                                         void toggleBedStatus(bed.id, "MAINTENANCE")
                                       }
@@ -536,7 +629,9 @@ export default function RoomsAndBedsPage() {
                                     <Button
                                       size="sm"
                                       variant="outline"
-                                      onClick={() => void cancelHold(hold.holdId)}
+                                      isLoading={busyBedId === bed.id}
+                                      disabled={Boolean(busyBedId)}
+                                      onClick={() => void cancelHold(hold.holdId, bed.id)}
                                     >
                                       Cancel Hold
                                     </Button>
@@ -559,6 +654,8 @@ export default function RoomsAndBedsPage() {
                                   <Button
                                     size="sm"
                                     variant="outline"
+                                    isLoading={busyBedId === bed.id}
+                                    disabled={Boolean(busyBedId)}
                                     onClick={() => void toggleBedStatus(bed.id, "VACANT")}
                                   >
                                     Mark Ready (Vacant)
@@ -573,13 +670,30 @@ export default function RoomsAndBedsPage() {
                   );
                 })}
               </div>
+              <PaginationControls
+                page={roomsPager.page}
+                totalPages={roomsPager.totalPages}
+                totalItems={roomsPager.totalItems}
+                pageSize={roomsPager.pageSize}
+                onPageChange={roomsPager.setPage}
+                onPageSizeChange={roomsPager.setPageSize}
+                pageSizeOptions={[6, 9, 18, 36]}
+                itemLabel="rooms"
+              />
+              </>
             )}
           </>
         )
       )}
 
       {/* Add Room Modal */}
-      <Dialog open={showAddRoom} onOpenChange={setShowAddRoom}>
+      <Dialog
+        open={showAddRoom}
+        onOpenChange={(open) => {
+          setShowAddRoom(open);
+          if (!open) setAddRoomError(null);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Create Room & Beds</DialogTitle>
@@ -587,9 +701,10 @@ export default function RoomsAndBedsPage() {
               Automatically creates a code for each bed and respects your plan bed limit.
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={createRoom} className="space-y-3">
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1">
+          <form onSubmit={createRoom} className="space-y-4">
+            {addRoomError && <Alert variant="destructive">{addRoomError}</Alert>}
+            <div className="grid sm:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
                 <Label htmlFor="r-num">Room Number</Label>
                 <Input
                   id="r-num"
@@ -601,7 +716,7 @@ export default function RoomsAndBedsPage() {
                   placeholder="105"
                 />
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <Label htmlFor="r-cap">Bed Capacity</Label>
                 <Input
                   id="r-cap"
@@ -615,7 +730,7 @@ export default function RoomsAndBedsPage() {
                   }
                 />
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <Label htmlFor="r-rent">Monthly Rent (INR)</Label>
                 <Input
                   id="r-rent"
@@ -626,7 +741,7 @@ export default function RoomsAndBedsPage() {
                   }
                 />
               </div>
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <Label htmlFor="r-dep">Security Deposit (INR)</Label>
                 <Input
                   id="r-dep"
@@ -661,6 +776,7 @@ export default function RoomsAndBedsPage() {
           if (!open) {
             setActionType(null);
             setSelectedBed(null);
+            setBedActionError(null);
           }
         }}
       >
@@ -675,11 +791,12 @@ export default function RoomsAndBedsPage() {
             </DialogTitle>
           </DialogHeader>
           <form onSubmit={submitBedAction} className="space-y-4">
+            {bedActionError && <Alert variant="destructive">{bedActionError}</Alert>}
             {(actionType === "RESERVE" ||
               (actionType === "CHECKIN" &&
                 selectedBed &&
                 !holdByBed.get(selectedBed.id))) && (
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <Label htmlFor="act-res">Select Resident</Label>
                 <Select
                   id="act-res"
@@ -699,7 +816,7 @@ export default function RoomsAndBedsPage() {
 
             {actionType === "TRANSFER" && (
               <>
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <Label htmlFor="tr-target">Target Vacant Bed</Label>
                   <Select
                     id="tr-target"
@@ -715,7 +832,7 @@ export default function RoomsAndBedsPage() {
                     ))}
                   </Select>
                 </div>
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <Label htmlFor="tr-reason">Transfer Reason</Label>
                   <Input
                     id="tr-reason"

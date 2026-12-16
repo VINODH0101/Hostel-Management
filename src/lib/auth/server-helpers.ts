@@ -51,48 +51,48 @@ export async function requireShellContext(): Promise<ShellContextData> {
     };
   }
 
-  const [org] = await db
-    .select({
-      id: organizations.id,
-      name: organizations.name,
-      isDemoData: organizations.isDemoData,
-    })
-    .from(organizations)
-    .where(eq(organizations.id, auth.organizationId))
-    .limit(1);
-
-  const [sub] = await db
-    .select({
-      tier: organizationSubscriptions.tier,
-      status: organizationSubscriptions.status,
-      maxBeds: organizationSubscriptions.maxBeds,
-      maxProperties: organizationSubscriptions.maxProperties,
-    })
-    .from(organizationSubscriptions)
-    .where(eq(organizationSubscriptions.organizationId, auth.organizationId))
-    .limit(1);
-
-  const propRows = await db
-    .select({
-      id: properties.id,
-      name: properties.name,
-      code: properties.code,
-      mode: properties.mode,
-      enabledModules: properties.enabledModules,
-    })
-    .from(properties)
-    .where(
-      auth.propertyId
-        ? and(
-            eq(properties.organizationId, auth.organizationId),
-            eq(properties.id, auth.propertyId),
-            isNull(properties.archivedAt)
-          )
-        : and(
-            eq(properties.organizationId, auth.organizationId),
-            isNull(properties.archivedAt)
-          )
-    );
+  const [[org], [sub], propRows] = await Promise.all([
+    db
+      .select({
+        id: organizations.id,
+        name: organizations.name,
+        isDemoData: organizations.isDemoData,
+      })
+      .from(organizations)
+      .where(eq(organizations.id, auth.organizationId))
+      .limit(1),
+    db
+      .select({
+        tier: organizationSubscriptions.tier,
+        status: organizationSubscriptions.status,
+        maxBeds: organizationSubscriptions.maxBeds,
+        maxProperties: organizationSubscriptions.maxProperties,
+      })
+      .from(organizationSubscriptions)
+      .where(eq(organizationSubscriptions.organizationId, auth.organizationId))
+      .limit(1),
+    db
+      .select({
+        id: properties.id,
+        name: properties.name,
+        code: properties.code,
+        mode: properties.mode,
+        enabledModules: properties.enabledModules,
+      })
+      .from(properties)
+      .where(
+        auth.propertyId
+          ? and(
+              eq(properties.organizationId, auth.organizationId),
+              eq(properties.id, auth.propertyId),
+              isNull(properties.archivedAt)
+            )
+          : and(
+              eq(properties.organizationId, auth.organizationId),
+              isNull(properties.archivedAt)
+            )
+      ),
+  ]);
 
   return {
     auth,

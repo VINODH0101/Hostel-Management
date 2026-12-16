@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { and, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { messOptLogs, messSubscriptions, residents } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { AppError, handleApiError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import { toggleMessMealOpt } from "@/lib/services/institutional";
 
 export async function GET(request: Request) {
@@ -12,6 +13,7 @@ export async function GET(request: Request) {
     const ctx = await requireAuth();
     const url = new URL(request.url);
     const propertyId = ctx.propertyId ?? url.searchParams.get("propertyId");
+    const { page, limit, offset } = parsePagination(url, 50, 100);
 
     if (ctx.activeRole === "RESIDENT") {
       const [resident] = await db
@@ -19,17 +21,34 @@ export async function GET(request: Request) {
         .from(residents)
         .where(eq(residents.userId, ctx.userId))
         .limit(1);
-      if (!resident) return NextResponse.json({ subscriptions: [], optLogs: [] });
-      const subs = await db
-        .select()
-        .from(messSubscriptions)
-        .where(eq(messSubscriptions.residentId, resident.id));
-      const opts = await db
-        .select()
-        .from(messOptLogs)
-        .where(eq(messOptLogs.residentId, resident.id))
-        .orderBy(desc(messOptLogs.mealDate));
-      return NextResponse.json({ subscriptions: subs, optLogs: opts });
+      if (!resident) {
+        return NextResponse.json({
+          subscriptions: [],
+          optLogs: [],
+          pagination: buildPaginationMeta(page, limit, 0),
+        });
+      }
+      const subWhere = eq(messSubscriptions.residentId, resident.id);
+      const [[subTotalRow], subs, opts] = await Promise.all([
+        db.select({ value: count() }).from(messSubscriptions).where(subWhere),
+        db
+          .select()
+          .from(messSubscriptions)
+          .where(subWhere)
+          .limit(limit)
+          .offset(offset),
+        db
+          .select()
+          .from(messOptLogs)
+          .where(eq(messOptLogs.residentId, resident.id))
+          .orderBy(desc(messOptLogs.mealDate))
+          .limit(100),
+      ]);
+      return NextResponse.json({
+        subscriptions: subs,
+        optLogs: opts,
+        pagination: buildPaginationMeta(page, limit, Number(subTotalRow?.value ?? 0)),
+      });
     }
 
     requirePermission(ctx, "mess:manage", {
@@ -38,35 +57,43 @@ export async function GET(request: Request) {
     });
     if (!ctx.organizationId) throw new AppError("Organization required", 400);
 
+    const subWhere = propertyId
+      ? and(
+          eq(messSubscriptions.organizationId, ctx.organizationId),
+          eq(messSubscriptions.propertyId, propertyId)
+        )
+      : eq(messSubscriptions.organizationId, ctx.organizationId);
+
     // Mess staff sees subscription + minimum necessary allergy instructions only (no rent/docs)
-    const subs = await db
-      .select({
-        id: messSubscriptions.id,
-        residentId: messSubscriptions.residentId,
-        residentName: residents.fullName,
-        planName: messSubscriptions.planName,
-        allergyInstructions: messSubscriptions.allergyInstructions,
-        isActive: messSubscriptions.isActive,
-      })
-      .from(messSubscriptions)
-      .innerJoin(residents, eq(messSubscriptions.residentId, residents.id))
-      .where(
-        propertyId
-          ? and(
-              eq(messSubscriptions.organizationId, ctx.organizationId),
-              eq(messSubscriptions.propertyId, propertyId)
-            )
-          : eq(messSubscriptions.organizationId, ctx.organizationId)
-      );
+    const [[subTotalRow], subs, optLogs] = await Promise.all([
+      db.select({ value: count() }).from(messSubscriptions).where(subWhere),
+      db
+        .select({
+          id: messSubscriptions.id,
+          residentId: messSubscriptions.residentId,
+          residentName: residents.fullName,
+          planName: messSubscriptions.planName,
+          allergyInstructions: messSubscriptions.allergyInstructions,
+          isActive: messSubscriptions.isActive,
+        })
+        .from(messSubscriptions)
+        .innerJoin(residents, eq(messSubscriptions.residentId, residents.id))
+        .where(subWhere)
+        .limit(limit)
+        .offset(offset),
+      db
+        .select()
+        .from(messOptLogs)
+        .where(eq(messOptLogs.organizationId, ctx.organizationId))
+        .orderBy(desc(messOptLogs.mealDate))
+        .limit(100),
+    ]);
 
-    const optLogs = await db
-      .select()
-      .from(messOptLogs)
-      .where(eq(messOptLogs.organizationId, ctx.organizationId))
-      .orderBy(desc(messOptLogs.mealDate))
-      .limit(100);
-
-    return NextResponse.json({ subscriptions: subs, optLogs });
+    return NextResponse.json({
+      subscriptions: subs,
+      optLogs,
+      pagination: buildPaginationMeta(page, limit, Number(subTotalRow?.value ?? 0)),
+    });
   } catch (error) {
     return handleApiError(error);
   }

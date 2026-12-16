@@ -56,6 +56,7 @@ export async function GET(
         onboardingStatus: resident.onboardingStatus,
         verificationNotes: resident.verificationNotes,
         agreementAcceptedAt: resident.agreementAcceptedAt,
+        hasPortalAccount: Boolean(resident.userId),
       },
       property,
       documents,
@@ -67,11 +68,18 @@ export async function GET(
 
 const updateOnboardingSchema = z.object({
   fullName: z.string().min(2).max(100).optional(),
-  email: z.string().email().optional(),
-  emergencyContactName: z.string().min(2).max(100).optional(),
-  emergencyContactPhone: z.string().min(10).max(15).optional(),
+  email: z
+    .union([z.string().email(), z.literal("")])
+    .optional()
+    .transform((v) => (v ? v : undefined)),
+  emergencyContactName: z.string().max(100).optional(),
+  emergencyContactPhone: z.string().max(15).optional(),
   acceptAgreement: z.boolean().optional(),
   submitForVerification: z.boolean().optional(),
+  portalPassword: z
+    .union([z.string().min(8).max(100), z.literal("")])
+    .optional()
+    .transform((v) => (v ? v : undefined)),
 });
 
 export async function POST(
@@ -119,7 +127,14 @@ export async function POST(
 
     const body = updateOnboardingSchema.parse(await request.json());
     const updated = await resumeOnboardingByToken(db, token, body);
-    return NextResponse.json({ resident: updated });
+    const { onboardingToken: _hidden, ...safeResident } = updated;
+    void _hidden;
+    return NextResponse.json({
+      resident: {
+        ...safeResident,
+        hasPortalAccount: Boolean(updated.userId),
+      },
+    });
   } catch (error) {
     return handleApiError(error);
   }

@@ -35,6 +35,11 @@ export const organizations = pgTable("organizations", {
   contactEmail: text("contact_email").notNull(),
   contactPhone: text("contact_phone").notNull(),
   gstin: text("gstin"),
+  invoiceSeq: integer("invoice_seq").notNull().default(0),
+  receiptSeq: integer("receipt_seq").notNull().default(0),
+  whatsappEnabled: boolean("whatsapp_enabled").notNull().default(false),
+  whatsappPhoneNumberId: text("whatsapp_phone_number_id"),
+  whatsappBusinessNumber: text("whatsapp_business_number"),
   isDemoData: boolean("is_demo_data").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   archivedAt: timestamp("archived_at", { withTimezone: true }),
@@ -141,6 +146,13 @@ export const users = pgTable("users", {
   passwordHash: text("password_hash").notNull(),
   preferredLanguage: text("preferred_language").notNull().default("en"),
   isActive: boolean("is_active").notNull().default(true),
+  emailVerifiedAt: timestamp("email_verified_at", { withTimezone: true }),
+  emailVerificationTokenHash: text("email_verification_token_hash"),
+  emailVerificationExpiresAt: timestamp("email_verification_expires_at", {
+    withTimezone: true,
+  }),
+  failedLoginAttempts: integer("failed_login_attempts").notNull().default(0),
+  lockedUntil: timestamp("locked_until", { withTimezone: true }),
   tokenVersion: integer("token_version").notNull().default(1),
   lastLoginAt: timestamp("last_login_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
@@ -266,3 +278,12 @@ export const sensitiveAccessAuditLogs = pgTable(
     index("idx_sensitive_audit_org").on(table.organizationId, table.createdAt),
   ]
 );
+
+export const authRateLimits = pgTable("auth_rate_limits", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  bucketKey: text("bucket_key").notNull().unique(),
+  count: integer("count").notNull().default(0),
+  windowStart: timestamp("window_start", { withTimezone: true }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});

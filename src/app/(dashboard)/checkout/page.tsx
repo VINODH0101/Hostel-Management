@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import {
   AlertTriangle as AlertTriangleUiIcon,
   CheckCircle2 as CheckCircleUiIcon,
@@ -17,9 +18,18 @@ import {
 } from "@/components/ui/dialog";
 import { EmptyState } from "@/components/ui/empty-state";
 import { PageHeader } from "@/components/ui/page-header";
+import {
+  PaginationControls,
+  usePagination,
+  type ServerPaginationMeta,
+} from "@/components/ui/pagination-controls";
 import { CardGridSkeleton } from "@/components/ui/skeleton";
 import { StatCard } from "@/components/ui/stat-card";
 import { CheckCircle2, ClipboardCheck, Sparkles } from "lucide-react";
+import {
+  ActionFeedback,
+  type FeedbackState,
+} from "@/components/ui/action-feedback";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -37,6 +47,7 @@ import { Select } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/toast";
 import { formatDateIN } from "@/lib/date";
+import { formatApiErrorMessage, readJsonSafe, toErrorMessage } from "@/lib/http";
 import { formatINR, rupeesToPaise } from "@/lib/money";
 import { formatStatusLabel } from "@/lib/utils";
 
@@ -85,8 +96,32 @@ export default function CheckoutAndTurnoverPage() {
     }>
   >([]);
   const [activeStays, setActiveStays] = React.useState<
-    Array<{ id: string; residentId: string }>
+    Array<{
+      id: string;
+      residentId: string;
+      residentName?: string;
+      bedCode?: string;
+      roomNumber?: string;
+      monthlyRentPaise?: number;
+    }>
   >([]);
+  const [refundApprovals, setRefundApprovals] = React.useState<
+    Array<{
+      id: string;
+      targetEntityId: string;
+      amountPaise: number;
+      status: string;
+    }>
+  >([]);
+  const [activeTab, setActiveTab] = React.useState<"settlements" | "housekeeping">(
+    "settlements"
+  );
+  const [refundMethods, setRefundMethods] = React.useState<
+    Record<string, "UPI" | "BANK_TRANSFER" | "CASH">
+  >({});
+  const [checkedChecklistItems, setCheckedChecklistItems] = React.useState<
+    Record<string, Record<number, boolean>>
+  >({});
 
   const [noticeForm, setNoticeForm] = React.useState({ stayId: "", reason: "" });
   const [dedForm, setDedForm] = React.useState({
@@ -96,32 +131,61 @@ export default function CheckoutAndTurnoverPage() {
     amountRupees: "2000",
   });
   const [error, setError] = React.useState<string | null>(null);
-  const [message, setMessage] = React.useState<string | null>(null);
+  const [noticeError, setNoticeError] = React.useState<string | null>(null);
+  const [deductionError, setDeductionError] = React.useState<string | null>(null);
+  const [settlementFeedback, setSettlementFeedback] =
+    React.useState<FeedbackState>(null);
+  const [housekeepingFeedback, setHousekeepingFeedback] =
+    React.useState<FeedbackState>(null);
   const [busy, setBusy] = React.useState(false);
+  const [checkoutsMeta, setCheckoutsMeta] = React.useState<ServerPaginationMeta | null>(null);
+  const [tasksMeta, setTasksMeta] = React.useState<ServerPaginationMeta | null>(null);
 
-  const load = React.useCallback(async () => {
-    const [coRes, hkRes, resRes] = await Promise.all([
-      fetch("/api/checkouts"),
-      fetch("/api/housekeeping"),
-      fetch("/api/residents"),
-    ]);
-    if (coRes.ok) {
-      const json = await coRes.json();
-      setCheckouts(json.checkouts ?? []);
-      setDeductions(json.deductions ?? []);
-      if (json.checkouts?.length > 0 && !dedForm.checkoutNoticeId) {
-        setDedForm((d) => ({ ...d, checkoutNoticeId: json.checkouts[0].id }));
+  const load = React.useCallback(async (coBatch = 1, hkBatch = 1) => {
+    try {
+      const [coRes, hkRes, resRes] = await Promise.all([
+        fetch(`/api/checkouts?limit=100&page=${coBatch}`),
+        fetch(`/api/housekeeping?limit=100&page=${hkBatch}`),
+        fetch("/api/residents?limit=100"),
+      ]);
+      const [coJson, hkJson, rJson] = await Promise.all([
+        coRes.ok
+          ? readJsonSafe<{
+              checkouts?: typeof checkouts;
+              deductions?: typeof deductions;
+              refundApprovals?: typeof refundApprovals;
+              pagination?: ServerPaginationMeta;
+            }>(coRes)
+          : null,
+        hkRes.ok
+          ? readJsonSafe<{ tasks?: typeof tasks; pagination?: ServerPaginationMeta }>(hkRes)
+          : null,
+        resRes.ok
+          ? readJsonSafe<{ activeStays?: typeof activeStays }>(resRes)
+          : null,
+      ]);
+      if (coJson) {
+        setCheckouts(coJson.checkouts ?? []);
+        setDeductions(coJson.deductions ?? []);
+        setRefundApprovals(coJson.refundApprovals ?? []);
+        setCheckoutsMeta(coJson.pagination ?? null);
+        if (coJson.checkouts && coJson.checkouts.length > 0 && !dedForm.checkoutNoticeId) {
+          setDedForm((d) => ({ ...d, checkoutNoticeId: coJson.checkouts![0]!.id }));
+        }
       }
-    }
-    if (hkRes.ok) {
-      setTasks((await hkRes.json()).tasks ?? []);
-    }
-    if (resRes.ok) {
-      const rJson = await resRes.json();
-      setActiveStays(rJson.activeStays ?? []);
-      if (rJson.activeStays?.length > 0 && !noticeForm.stayId) {
-        setNoticeForm((f) => ({ ...f, stayId: rJson.activeStays[0].id }));
+      if (hkJson) {
+        setTasks(hkJson.tasks ?? []);
+        setTasksMeta(hkJson.pagination ?? null);
       }
+      if (hkJson) setTasks(hkJson.tasks ?? []);
+      if (rJson) {
+        setActiveStays(rJson.activeStays ?? []);
+        if (rJson.activeStays && rJson.activeStays.length > 0 && !noticeForm.stayId) {
+          setNoticeForm((f) => ({ ...f, stayId: rJson.activeStays![0]!.id }));
+        }
+      }
+    } catch (err) {
+      setError(toErrorMessage(err, "Unable to load checkout records"));
     }
   }, [dedForm.checkoutNoticeId, noticeForm.stayId]);
 
@@ -138,28 +202,52 @@ export default function CheckoutAndTurnoverPage() {
     ])
       .then(async ([coRes, hkRes, resRes]) => {
         if (!active) return;
-        if (coRes.ok) {
-          const json = await coRes.json();
-          setCheckouts(json.checkouts ?? []);
-          setDeductions(json.deductions ?? []);
-          if (json.checkouts?.length > 0) {
+        const [coJson, hkJson, rJson] = await Promise.all([
+          coRes.ok
+            ? readJsonSafe<{
+                checkouts?: typeof checkouts;
+                deductions?: typeof deductions;
+                refundApprovals?: typeof refundApprovals;
+              }>(coRes)
+            : null,
+          hkRes.ok ? readJsonSafe<{ tasks?: typeof tasks }>(hkRes) : null,
+          resRes.ok
+            ? readJsonSafe<{ activeStays?: typeof activeStays }>(resRes)
+            : null,
+        ]);
+        if (!active) return;
+        if (coJson) {
+          const coList = coJson.checkouts ?? [];
+          setCheckouts(coList);
+          setDeductions(coJson.deductions ?? []);
+          setRefundApprovals(coJson.refundApprovals ?? []);
+          const firstOpen = coList.find((c) => c.status !== "COMPLETED");
+          if (firstOpen) {
             setDedForm((d) =>
-              d.checkoutNoticeId ? d : { ...d, checkoutNoticeId: json.checkouts[0].id }
+              d.checkoutNoticeId ? d : { ...d, checkoutNoticeId: firstOpen.id }
             );
           }
         }
-        if (hkRes.ok) {
-          setTasks((await hkRes.json()).tasks ?? []);
+        let loadedTasksCount = 0;
+        if (hkJson) {
+          const tList = hkJson.tasks ?? [];
+          loadedTasksCount = tList.length;
+          setTasks(tList);
         }
-        if (resRes.ok) {
-          const rJson = await resRes.json();
+        if (rJson) {
           setActiveStays(rJson.activeStays ?? []);
-          if (rJson.activeStays?.length > 0) {
+          if (rJson.activeStays && rJson.activeStays.length > 0) {
             setNoticeForm((f) =>
-              f.stayId ? f : { ...f, stayId: rJson.activeStays[0].id }
+              f.stayId ? f : { ...f, stayId: rJson.activeStays![0]!.id }
             );
           }
         }
+        if (!coRes.ok && loadedTasksCount > 0) {
+          setActiveTab("housekeeping");
+        }
+      })
+      .catch(() => {
+        if (active) setError("Unable to load checkout workbench right now.");
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -171,21 +259,32 @@ export default function CheckoutAndTurnoverPage() {
 
   async function submitNotice(e: React.FormEvent) {
     e.preventDefault();
+    if (!noticeForm.stayId) {
+      setNoticeError("Select an active stay before submitting a checkout notice.");
+      return;
+    }
     setBusy(true);
-    setError(null);
+    setNoticeError(null);
+    setSettlementFeedback(null);
     try {
       const res = await fetch("/api/checkouts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(noticeForm),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message ?? "Failed to submit notice");
-      setMessage("Checkout notice logged with timestamp & policy departure date.");
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        setNoticeError(formatApiErrorMessage(json, "Failed to submit notice"));
+        return;
+      }
+      const okMsg = "Checkout notice logged with timestamp & policy departure date.";
+      setSettlementFeedback({ type: "success", text: okMsg });
+      toast({ variant: "success", title: "Checkout notice submitted" });
       setNoticeForm((f) => ({ ...f, reason: "" }));
+      setNoticeOpen(false);
       await load();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Error");
+    } catch (err) {
+      setNoticeError(toErrorMessage(err, "Failed to submit notice"));
     } finally {
       setBusy(false);
     }
@@ -193,8 +292,14 @@ export default function CheckoutAndTurnoverPage() {
 
   async function addDeduction(e: React.FormEvent) {
     e.preventDefault();
+    const amountPaise = rupeesToPaise(dedForm.amountRupees);
+    if (amountPaise <= 0) {
+      setDeductionError("Deduction amount must be greater than ₹0.");
+      return;
+    }
     setBusy(true);
-    setError(null);
+    setDeductionError(null);
+    setSettlementFeedback(null);
     try {
       const res = await fetch(
         `/api/checkouts/${dedForm.checkoutNoticeId}/deductions`,
@@ -204,17 +309,23 @@ export default function CheckoutAndTurnoverPage() {
           body: JSON.stringify({
             category: dedForm.category,
             description: dedForm.description,
-            amountPaise: rupeesToPaise(dedForm.amountRupees),
+            amountPaise,
           }),
         }
       );
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message ?? "Failed to add deduction");
-      setMessage("Itemized deduction added.");
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        setDeductionError(formatApiErrorMessage(json, "Failed to add deduction"));
+        return;
+      }
+      const okMsg = "Itemized deduction added and sent to resident for review.";
+      setSettlementFeedback({ type: "success", text: okMsg });
+      toast({ variant: "success", title: "Deduction added" });
       setDedForm((d) => ({ ...d, description: "" }));
+      setDeductionOpen(false);
       await load();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Error");
+    } catch (err) {
+      setDeductionError(toErrorMessage(err, "Failed to add deduction"));
     } finally {
       setBusy(false);
     }
@@ -229,48 +340,80 @@ export default function CheckoutAndTurnoverPage() {
       setResolveTarget({ deductionId, decision });
       return;
     }
-    setError(null);
-    const res = await fetch(`/api/deductions/${deductionId}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "RESOLVE",
-        decision,
-        resolutionNotes: notes,
-      }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      setError(json.error?.message ?? "Resolution failed");
-      return;
+    setSettlementFeedback(null);
+    try {
+      const res = await fetch(`/api/deductions/${deductionId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "RESOLVE",
+          decision,
+          resolutionNotes: notes,
+        }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Resolution failed");
+        setSettlementFeedback({ type: "error", text: msg });
+        throw new Error(msg);
+      }
+      setSettlementFeedback({
+        type: "success",
+        text: `Dispute resolved as ${formatStatusLabel(decision)}.`,
+      });
+      toast({
+        variant: "success",
+        title: `Dispute resolved as ${decision}`,
+      });
+      await load();
+    } catch (err) {
+      const msg = toErrorMessage(err, "Resolution failed");
+      setSettlementFeedback({ type: "error", text: msg });
+      throw err instanceof Error ? err : new Error(msg);
     }
-    toast({
-      variant: "success",
-      title: `Dispute resolved as ${decision}`,
-    });
-    await load();
   }
 
-  async function settleCheckout(noticeId: string, refundablePaise: number) {
+  async function settleCheckout(
+    noticeId: string,
+    refundablePaise: number,
+    residentName: string,
+    approvalRequestId?: string
+  ) {
     setBusy(true);
-    setError(null);
+    setSettlementFeedback(null);
     try {
       const res = await fetch(`/api/checkouts/${noticeId}/settle`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           refundAmountPaise: refundablePaise,
-          refundMethod: "UPI",
+          refundMethod: refundMethods[noticeId] ?? "UPI",
           idempotencyKey: `settle-${noticeId}`,
+          ...(approvalRequestId ? { approvalRequestId } : {}),
         }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message ?? "Settlement failed");
-      if (json.pendingApproval) {
-        setMessage(
-          `Refund needs a second approval. Request ${json.approvalRequest.id} is queued in Finance → Approvals.`
-        );
+      const json = await readJsonSafe<{ pendingApproval?: boolean }>(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Settlement failed");
+        setSettlementFeedback({ type: "error", text: msg });
+        toast({ variant: "error", title: "Settlement blocked", description: msg });
+        return;
+      }
+      if (json?.pendingApproval) {
+        const msg = `Second approval required for ${residentName}'s refund (${formatINR(
+          refundablePaise
+        )}). Queued in Finance → Expenses & Approvals.`;
+        setSettlementFeedback({ type: "info", text: msg });
+        toast({
+          variant: "info",
+          title: "Secondary approval required",
+          description: msg,
+        });
       } else {
+        setSettlementFeedback({
+          type: "success",
+          text: `Checkout settled for ${residentName} & bed queued for cleaning.`,
+        });
         toast({
           variant: "success",
           title: "Checkout settled & bed queued for cleaning",
@@ -278,36 +421,59 @@ export default function CheckoutAndTurnoverPage() {
       }
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Error");
+      const msg = toErrorMessage(e, "Settlement failed");
+      setSettlementFeedback({ type: "error", text: msg });
+      toast({ variant: "error", title: "Settlement error", description: msg });
     } finally {
       setBusy(false);
     }
   }
 
   async function completeTurnover(taskId: string, lostItemsNote?: string) {
-    const res = await fetch("/api/housekeeping", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        taskId,
-        lostItemsNote: lostItemsNote || undefined,
-      }),
-    });
-    if (res.ok) {
+    setHousekeepingFeedback(null);
+    try {
+      const res = await fetch("/api/housekeeping", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          taskId,
+          lostItemsNote: lostItemsNote || undefined,
+        }),
+      });
+      if (!res.ok) {
+        const msg = "Could not complete housekeeping turnover";
+        setHousekeepingFeedback({ type: "error", text: msg });
+        throw new Error(msg);
+      }
+      setHousekeepingFeedback({
+        type: "success",
+        text: "Turnover completed. Bed released back to VACANT sellable inventory.",
+      });
       toast({
         variant: "success",
         title: "Turnover completed",
         description: "Bed released back to VACANT sellable inventory.",
       });
       await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not complete turnover";
+      setHousekeepingFeedback({ type: "error", text: msg });
+      throw err instanceof Error ? err : new Error(msg);
     }
   }
 
+  const openCheckouts = checkouts.filter((c) => c.status !== "COMPLETED");
+  const openNoticeStayIds = new Set(openCheckouts.map((c) => c.stayId));
+  const eligibleStays = activeStays.filter((s) => !openNoticeStayIds.has(s.id));
   const disputedCount = checkouts.filter((c) => c.status === "DISPUTED").length;
   const openCleaningCount = tasks.filter((t) => t.status !== "COMPLETED").length;
-  const refundableTotalPaise = checkouts
-    .filter((c) => c.status !== "COMPLETED")
-    .reduce((sum, c) => sum + Math.max(0, c.refundablePaise), 0);
+  const refundableTotalPaise = openCheckouts.reduce(
+    (sum, c) => sum + Math.max(0, c.refundablePaise),
+    0
+  );
+
+  const checkoutsPager = usePagination(checkouts, 6);
+  const tasksPager = usePagination(tasks, 6);
 
   return (
     <div className="space-y-6">
@@ -317,17 +483,34 @@ export default function CheckoutAndTurnoverPage() {
         description="Disputed deductions must be resolved before a move-out can be closed. Beds must be cleaned before they can be rented again."
         actions={
           <div className="flex flex-wrap gap-2">
-            {checkouts.length > 0 && (
+            {openCheckouts.length > 0 && (
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setDeductionOpen(true)}
+                onClick={() => {
+                  setDeductionError(null);
+                  setDedForm((d) => ({
+                    ...d,
+                    checkoutNoticeId: openCheckouts[0]!.id,
+                  }));
+                  setDeductionOpen(true);
+                }}
               >
                 <PlusUiIcon className="h-3.5 w-3.5" /> Add Deduction
               </Button>
             )}
-            {activeStays.length > 0 && (
-              <Button size="sm" onClick={() => setNoticeOpen(true)}>
+            {eligibleStays.length > 0 && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setNoticeError(null);
+                  setNoticeForm((f) => ({
+                    ...f,
+                    stayId: eligibleStays[0]!.id,
+                  }));
+                  setNoticeOpen(true);
+                }}
+              >
                 <PlusUiIcon className="h-3.5 w-3.5" /> Submit Notice
               </Button>
             )}
@@ -336,7 +519,6 @@ export default function CheckoutAndTurnoverPage() {
       />
 
       {error && <Alert variant="destructive">{error}</Alert>}
-      {message && <Alert variant="success">{message}</Alert>}
 
       {!loading && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -371,7 +553,10 @@ export default function CheckoutAndTurnoverPage() {
         </div>
       )}
 
-      <Tabs defaultValue="settlements">
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => setActiveTab(v as "settlements" | "housekeeping")}
+      >
         <TabsList>
           <TabsTrigger value="settlements">Notices & Deposit Settlements</TabsTrigger>
           <TabsTrigger value="housekeeping">
@@ -380,6 +565,10 @@ export default function CheckoutAndTurnoverPage() {
         </TabsList>
 
         <TabsContent value="settlements" className="space-y-4">
+          <ActionFeedback
+            feedback={settlementFeedback}
+            onDismiss={() => setSettlementFeedback(null)}
+          />
           {loading ? (
             <CardGridSkeleton count={2} />
           ) : checkouts.length === 0 ? (
@@ -396,8 +585,9 @@ export default function CheckoutAndTurnoverPage() {
               }
             />
           ) : (
+            <>
             <div className="space-y-4">
-              {checkouts.map((c) => {
+              {checkoutsPager.pagedItems.map((c) => {
               const items = deductions.filter((d) => d.checkoutNoticeId === c.id);
               return (
                 <Card key={c.id}>
@@ -459,7 +649,7 @@ export default function CheckoutAndTurnoverPage() {
                           >
                             <div>
                               <span className="font-semibold">
-                                [{d.category}] {d.description} — {formatINR(d.amountPaise)}
+                                [{formatStatusLabel(d.category)}] {d.description} — {formatINR(d.amountPaise)}
                               </span>
                               {d.disputeReason && (
                                 <p className="text-destructive mt-0.5">
@@ -469,7 +659,9 @@ export default function CheckoutAndTurnoverPage() {
                             </div>
                             <div className="flex items-center gap-2">
                               <Badge variant={d.status === "DISPUTED" ? "maintenance" : "secondary"}>
-                                {formatStatusLabel(d.status)}
+                                {d.status === "PROPOSED"
+                                  ? "Awaiting Resident Ack"
+                                  : formatStatusLabel(d.status)}
                               </Badge>
                               {d.status === "DISPUTED" && (
                                 <>
@@ -494,31 +686,110 @@ export default function CheckoutAndTurnoverPage() {
                       </div>
                     )}
 
-                    {c.status !== "COMPLETED" && (
-                      <div className="flex justify-end">
-                        <Button
-                          disabled={c.status === "DISPUTED"}
-                          isLoading={busy}
-                          onClick={() => void settleCheckout(c.id, c.refundablePaise)}
-                        >
-                          <CheckCircle2 className="h-4 w-4" /> Confirm Physical Exit & Settle Refund
-                        </Button>
-                      </div>
-                    )}
+                    {c.status !== "COMPLETED" && (() => {
+                      const hasPendingResidentAck = items.some((d) => d.status === "PROPOSED");
+                      const hasDisputed = items.some((d) => d.status === "DISPUTED");
+                      const matchingApproval = refundApprovals.find(
+                        (a) =>
+                          a.targetEntityId === c.id &&
+                          a.amountPaise === c.refundablePaise &&
+                          (a.status === "APPROVED" || a.status === "PENDING")
+                      );
+                      const approvedId =
+                        matchingApproval?.status === "APPROVED" ? matchingApproval.id : undefined;
+                      const pendingApproval = matchingApproval?.status === "PENDING";
+
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          {(hasPendingResidentAck || hasDisputed || pendingApproval || approvedId) && (
+                            <p className="text-xs text-muted-foreground">
+                              {hasDisputed ? (
+                                "Resolve disputed deductions before closing settlement."
+                              ) : hasPendingResidentAck ? (
+                                "Resident must acknowledge or dispute proposed deductions before settlement."
+                              ) : approvedId ? (
+                                "Secondary refund approval granted — select refund method and finalize."
+                              ) : (
+                                <>
+                                  Awaiting secondary approval in{" "}
+                                  <Link href="/finance" className="text-primary font-semibold underline">
+                                    Finance → Expenses &amp; Approvals
+                                  </Link>
+                                  .
+                                </>
+                              )}
+                            </p>
+                          )}
+                          <div className="ml-auto flex flex-wrap items-center gap-2">
+                            {c.refundablePaise > 0 && (
+                              <Select
+                                aria-label={`Refund payout method for ${c.residentName}`}
+                                className="h-9 w-full sm:w-44 text-xs"
+                                value={refundMethods[c.id] ?? "UPI"}
+                                onChange={(e) =>
+                                  setRefundMethods((prev) => ({
+                                    ...prev,
+                                    [c.id]: e.target.value as "UPI" | "BANK_TRANSFER" | "CASH",
+                                  }))
+                                }
+                              >
+                                <option value="UPI">Refund: UPI</option>
+                                <option value="BANK_TRANSFER">Refund: Bank</option>
+                                <option value="CASH">Refund: Cash</option>
+                              </Select>
+                            )}
+                            <Button
+                              disabled={c.status === "DISPUTED" || hasPendingResidentAck || hasDisputed}
+                              isLoading={busy}
+                              onClick={() =>
+                                void settleCheckout(
+                                  c.id,
+                                  c.refundablePaise,
+                                  c.residentName,
+                                  approvedId
+                                )
+                              }
+                            >
+                              <CheckCircle2 className="h-4 w-4" /> Confirm Physical Exit &amp; Settle Refund
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </CardContent>
                 </Card>
               );
             })}
             </div>
+            <PaginationControls
+              page={checkoutsPager.page}
+              totalPages={checkoutsPager.totalPages}
+              totalItems={checkoutsPager.totalItems}
+              pageSize={checkoutsPager.pageSize}
+              onPageChange={checkoutsPager.setPage}
+              onPageSizeChange={checkoutsPager.setPageSize}
+              pageSizeOptions={[5, 6, 12, 24]}
+              itemLabel="move-out cases"
+              serverPagination={checkoutsMeta}
+              onServerPageChange={(nextBatch) =>
+                void load(nextBatch, tasksMeta?.page ?? 1)
+              }
+            />
+            </>
           )}
         </TabsContent>
 
         <TabsContent value="housekeeping" className="space-y-4">
+          <ActionFeedback
+            feedback={housekeepingFeedback}
+            onDismiss={() => setHousekeepingFeedback(null)}
+          />
           {tasks.length === 0 ? (
             <p className="text-sm text-muted-foreground">No turnover tasks queued.</p>
           ) : (
+            <>
             <div className="grid sm:grid-cols-2 gap-4">
-              {tasks.map((t) => (
+              {tasksPager.pagedItems.map((t) => (
                 <Card key={t.id}>
                   <CardHeader>
                     <div className="flex items-center justify-between">
@@ -532,10 +803,35 @@ export default function CheckoutAndTurnoverPage() {
                     </div>
                   </CardHeader>
                   <CardContent className="space-y-3 text-xs">
-                    <ul className="space-y-1 list-disc pl-4 text-muted-foreground">
-                      {t.checklist.map((c, idx) => (
-                        <li key={idx}>{c.item}</li>
-                      ))}
+                    <ul className="space-y-1.5 text-muted-foreground">
+                      {t.checklist.map((c, idx) => {
+                        const checked =
+                          checkedChecklistItems[t.id]?.[idx] ??
+                          (t.status === "COMPLETED" ? true : c.done);
+                        return (
+                          <li key={idx}>
+                            <label className="inline-flex items-center gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                disabled={t.status === "COMPLETED"}
+                                checked={checked}
+                                onChange={(e) =>
+                                  setCheckedChecklistItems((prev) => ({
+                                    ...prev,
+                                    [t.id]: {
+                                      ...(prev[t.id] ?? {}),
+                                      [idx]: e.target.checked,
+                                    },
+                                  }))
+                                }
+                              />
+                              <span className={checked ? "line-through opacity-75" : ""}>
+                                {c.item}
+                              </span>
+                            </label>
+                          </li>
+                        );
+                      })}
                     </ul>
                     {t.lostItemsNote && (
                       <p className="font-medium">Lost & Found Note: {t.lostItemsNote}</p>
@@ -549,11 +845,32 @@ export default function CheckoutAndTurnoverPage() {
                 </Card>
               ))}
             </div>
+            <PaginationControls
+              page={tasksPager.page}
+              totalPages={tasksPager.totalPages}
+              totalItems={tasksPager.totalItems}
+              pageSize={tasksPager.pageSize}
+              onPageChange={tasksPager.setPage}
+              onPageSizeChange={tasksPager.setPageSize}
+              pageSizeOptions={[6, 12, 24]}
+              itemLabel="housekeeping tasks"
+              serverPagination={tasksMeta}
+              onServerPageChange={(nextBatch) =>
+                void load(checkoutsMeta?.page ?? 1, nextBatch)
+              }
+            />
+            </>
           )}
         </TabsContent>
       </Tabs>
 
-      <Dialog open={noticeOpen} onOpenChange={setNoticeOpen}>
+      <Dialog
+        open={noticeOpen}
+        onOpenChange={(open) => {
+          setNoticeOpen(open);
+          if (!open) setNoticeError(null);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Submit Checkout Notice</DialogTitle>
@@ -561,23 +878,22 @@ export default function CheckoutAndTurnoverPage() {
               Records a timestamped exit notice and calculates any short-notice adjustment.
             </DialogDescription>
           </DialogHeader>
-          <form
-            onSubmit={async (e) => {
-              await submitNotice(e);
-              setNoticeOpen(false);
-            }}
-            className="space-y-3.5 pt-2"
-          >
+          <form onSubmit={submitNotice} className="space-y-3.5 pt-2">
+            {noticeError && <Alert variant="destructive">{noticeError}</Alert>}
             <div className="space-y-1.5">
-              <Label htmlFor="co-stay">Active Stay</Label>
+              <Label htmlFor="co-stay">Resident / Active Stay</Label>
               <Select
                 id="co-stay"
+                required
                 value={noticeForm.stayId}
                 onChange={(e) => setNoticeForm({ ...noticeForm, stayId: e.target.value })}
               >
-                {activeStays.map((s) => (
+                {eligibleStays.map((s) => (
                   <option key={s.id} value={s.id}>
-                    Stay {s.id.slice(0, 8)}...
+                    {s.residentName ?? "Resident"}
+                    {s.roomNumber || s.bedCode
+                      ? ` — Room ${s.roomNumber ?? ""} · ${s.bedCode ?? ""}`
+                      : ""}
                   </option>
                 ))}
               </Select>
@@ -604,7 +920,13 @@ export default function CheckoutAndTurnoverPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={deductionOpen} onOpenChange={setDeductionOpen}>
+      <Dialog
+        open={deductionOpen}
+        onOpenChange={(open) => {
+          setDeductionOpen(open);
+          if (!open) setDeductionError(null);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Add Itemized Deduction</DialogTitle>
@@ -612,25 +934,21 @@ export default function CheckoutAndTurnoverPage() {
               Residents can review and dispute itemized deductions in their portal before settlement closes.
             </DialogDescription>
           </DialogHeader>
-          <form
-            onSubmit={async (e) => {
-              await addDeduction(e);
-              setDeductionOpen(false);
-            }}
-            className="space-y-3.5 pt-2"
-          >
+          <form onSubmit={addDeduction} className="space-y-3.5 pt-2">
+            {deductionError && <Alert variant="destructive">{deductionError}</Alert>}
             <div className="space-y-1.5">
-              <Label htmlFor="ded-case">Checkout Case</Label>
+              <Label htmlFor="ded-case">Open Checkout Case</Label>
               <Select
                 id="ded-case"
+                required
                 value={dedForm.checkoutNoticeId}
                 onChange={(e) =>
                   setDedForm({ ...dedForm, checkoutNoticeId: e.target.value })
                 }
               >
-                {checkouts.map((c) => (
+                {openCheckouts.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.residentName} ({formatStatusLabel(c.status)})
+                    {c.residentName} ({formatStatusLabel(c.status)} · Held {formatINR(c.depositHeldPaise)})
                   </option>
                 ))}
               </Select>

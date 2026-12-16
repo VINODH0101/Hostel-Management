@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 
 if (fs.existsSync(".env") && typeof process.loadEnvFile === "function") {
   process.loadEnvFile(".env");
@@ -46,11 +46,71 @@ export async function seedDemoDatabase(dbClient: AppDatabase = db) {
     .where(eq(organizations.slug, "sapphire-demo"))
     .limit(1);
 
+  const demoPasswordHash = await hashPassword("Demo@1234");
+  const verifiedAt = new Date();
+
   if (existingOrg) {
+    // Ensure upgraded demo databases have verified demo emails, sequences, and a second approver.
+    const demoEmails = [
+      "owner@demo.hostelops.in",
+      "director@demo.hostelops.in",
+      "admin@demo.hostelops.in",
+      "accountant@demo.hostelops.in",
+      "warden@demo.hostelops.in",
+      "guard@demo.hostelops.in",
+      "maintenance@demo.hostelops.in",
+      "housekeeping@demo.hostelops.in",
+      "mess@demo.hostelops.in",
+      "medical@demo.hostelops.in",
+      "resident@demo.hostelops.in",
+      "rohan@demo.hostelops.in",
+      "diya@demo.hostelops.in",
+      "guardian@demo.hostelops.in",
+      "superadmin@demo.hostelops.in",
+    ];
+    await dbClient
+      .update(users)
+      .set({ emailVerifiedAt: verifiedAt })
+      .where(and(inArray(users.email, demoEmails), isNull(users.emailVerifiedAt)));
+
+    if ((existingOrg.invoiceSeq ?? 0) < 2 || (existingOrg.receiptSeq ?? 0) < 3) {
+      await dbClient
+        .update(organizations)
+        .set({
+          invoiceSeq: Math.max(2, existingOrg.invoiceSeq ?? 0),
+          receiptSeq: Math.max(3, existingOrg.receiptSeq ?? 0),
+        })
+        .where(eq(organizations.id, existingOrg.id));
+    }
+
+    const [existingDirector] = await dbClient
+      .select()
+      .from(users)
+      .where(eq(users.email, "director@demo.hostelops.in"))
+      .limit(1);
+
+    if (!existingDirector) {
+      const [directorUser] = await dbClient
+        .insert(users)
+        .values({
+          email: "director@demo.hostelops.in",
+          fullName: "Nandini Deshmukh",
+          phone: "9880011220",
+          passwordHash: demoPasswordHash,
+          emailVerifiedAt: verifiedAt,
+        })
+        .returning();
+
+      await dbClient.insert(roleAssignments).values({
+        userId: directorUser!.id,
+        organizationId: existingOrg.id,
+        propertyId: null,
+        role: "INSTITUTION_ADMIN",
+      });
+    }
+
     return { alreadySeeded: true, organizationId: existingOrg.id };
   }
-
-  const demoPasswordHash = await hashPassword("Demo@1234");
 
   const [org] = await dbClient
     .insert(organizations)
@@ -61,6 +121,8 @@ export async function seedDemoDatabase(dbClient: AppDatabase = db) {
       contactPhone: "9880011223",
       gstin: "29AABCS1234F1Z5",
       isDemoData: true,
+      invoiceSeq: 2,
+      receiptSeq: 3,
     })
     .returning();
 
@@ -326,20 +388,21 @@ export async function seedDemoDatabase(dbClient: AppDatabase = db) {
   const userRows = await dbClient
     .insert(users)
     .values([
-      { email: "owner@demo.hostelops.in", fullName: "Vikramaditya Rao", phone: "9880011223", passwordHash: demoPasswordHash },
-      { email: "admin@demo.hostelops.in", fullName: "Sneha Kulkarni", phone: "9880011224", passwordHash: demoPasswordHash },
-      { email: "accountant@demo.hostelops.in", fullName: "Raghavendra Iyer", phone: "9880011225", passwordHash: demoPasswordHash },
-      { email: "warden@demo.hostelops.in", fullName: "Prof. Anita Joshi", phone: "9880011226", passwordHash: demoPasswordHash },
-      { email: "guard@demo.hostelops.in", fullName: "Ramesh Gatekeeper", phone: "9880011227", passwordHash: demoPasswordHash },
-      { email: "maintenance@demo.hostelops.in", fullName: "Suresh Electrician", phone: "9880011228", passwordHash: demoPasswordHash },
-      { email: "housekeeping@demo.hostelops.in", fullName: "Lakshmi Housekeeping", phone: "9880011229", passwordHash: demoPasswordHash },
-      { email: "mess@demo.hostelops.in", fullName: "Chef Murugan", phone: "9880011230", passwordHash: demoPasswordHash },
-      { email: "medical@demo.hostelops.in", fullName: "Dr. Kavita Menon", phone: "9880011231", passwordHash: demoPasswordHash },
-      { email: "resident@demo.hostelops.in", fullName: "Aarav Sharma", phone: "9876543210", passwordHash: demoPasswordHash },
-      { email: "rohan@demo.hostelops.in", fullName: "Rohan Verma", phone: "9876543211", passwordHash: demoPasswordHash },
-      { email: "diya@demo.hostelops.in", fullName: "Diya Sharma", phone: "9876543212", passwordHash: demoPasswordHash },
-      { email: "guardian@demo.hostelops.in", fullName: "Sunita Sharma", phone: "9876543213", passwordHash: demoPasswordHash },
-      { email: "superadmin@demo.hostelops.in", fullName: "Platform Super Admin", phone: "9880099999", passwordHash: demoPasswordHash },
+      { email: "owner@demo.hostelops.in", fullName: "Vikramaditya Rao", phone: "9880011223", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "director@demo.hostelops.in", fullName: "Nandini Deshmukh", phone: "9880011220", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "admin@demo.hostelops.in", fullName: "Sneha Kulkarni", phone: "9880011224", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "accountant@demo.hostelops.in", fullName: "Raghavendra Iyer", phone: "9880011225", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "warden@demo.hostelops.in", fullName: "Prof. Anita Joshi", phone: "9880011226", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "guard@demo.hostelops.in", fullName: "Ramesh Gatekeeper", phone: "9880011227", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "maintenance@demo.hostelops.in", fullName: "Suresh Electrician", phone: "9880011228", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "housekeeping@demo.hostelops.in", fullName: "Lakshmi Housekeeping", phone: "9880011229", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "mess@demo.hostelops.in", fullName: "Chef Murugan", phone: "9880011230", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "medical@demo.hostelops.in", fullName: "Dr. Kavita Menon", phone: "9880011231", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "resident@demo.hostelops.in", fullName: "Aarav Sharma", phone: "9876543210", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "rohan@demo.hostelops.in", fullName: "Rohan Verma", phone: "9876543211", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "diya@demo.hostelops.in", fullName: "Diya Sharma", phone: "9876543212", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "guardian@demo.hostelops.in", fullName: "Sunita Sharma", phone: "9876543213", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
+      { email: "superadmin@demo.hostelops.in", fullName: "Platform Super Admin", phone: "9880099999", passwordHash: demoPasswordHash, emailVerifiedAt: verifiedAt },
     ])
     .returning();
 
@@ -349,6 +412,8 @@ export async function seedDemoDatabase(dbClient: AppDatabase = db) {
     { userId: uByEmail.get("owner@demo.hostelops.in")!.id, organizationId: org!.id, propertyId: null, role: "HOSTEL_OWNER" },
     // Secondary role so Owner can demonstrate instant role/context switcher!
     { userId: uByEmail.get("owner@demo.hostelops.in")!.id, organizationId: org!.id, propertyId: campusProp!.id, role: "WARDEN" },
+    // Organization-wide co-approver so >threshold refunds and threshold adjustments complete in demo orgs
+    { userId: uByEmail.get("director@demo.hostelops.in")!.id, organizationId: org!.id, propertyId: null, role: "INSTITUTION_ADMIN" },
     { userId: uByEmail.get("admin@demo.hostelops.in")!.id, organizationId: org!.id, propertyId: pgProp!.id, role: "HOSTEL_ADMIN" },
     { userId: uByEmail.get("accountant@demo.hostelops.in")!.id, organizationId: org!.id, propertyId: null, role: "ACCOUNTANT" },
     { userId: uByEmail.get("warden@demo.hostelops.in")!.id, organizationId: org!.id, propertyId: campusProp!.id, role: "WARDEN" },

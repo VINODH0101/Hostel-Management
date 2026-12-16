@@ -11,13 +11,29 @@ function formatPdfINR(paise: number): string {
   return `INR ${rupees}`;
 }
 
+export function escapeCsvCell(
+  cell: string | number | boolean | null | undefined
+): string {
+  if (cell == null) return "";
+  const str = String(cell);
+  if (str.length === 0) return "";
+  const trimmedLeading = str.replace(/^[\s\u0000]+/, "");
+  if (
+    /^[=+\-@\t\r]/.test(str) ||
+    (trimmedLeading.length > 0 && /^[=+\-@]/.test(trimmedLeading))
+  ) {
+    return `'${str}`;
+  }
+  return str;
+}
+
 export function generateCsvString(
   headers: string[],
   rows: Array<Array<string | number | boolean | null | undefined>>
 ): string {
   return Papa.unparse({
-    fields: headers,
-    data: rows.map((r) => r.map((cell) => (cell == null ? "" : String(cell)))),
+    fields: headers.map((h) => escapeCsvCell(h)),
+    data: rows.map((r) => r.map((cell) => escapeCsvCell(cell))),
   });
 }
 
@@ -28,11 +44,17 @@ export async function generateExcelBuffer(
 ): Promise<Buffer> {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet(sheetName.slice(0, 31));
-  sheet.addRow(headers);
+  sheet.addRow(headers.map((h) => escapeCsvCell(h)));
   const headerRow = sheet.getRow(1);
   headerRow.font = { bold: true };
   for (const row of rows) {
-    sheet.addRow(row.map((cell) => (cell == null ? "" : cell)));
+    sheet.addRow(
+      row.map((cell) => {
+        if (cell == null) return "";
+        if (typeof cell === "string") return escapeCsvCell(cell);
+        return cell;
+      })
+    );
   }
   sheet.columns.forEach((col) => {
     col.width = 20;

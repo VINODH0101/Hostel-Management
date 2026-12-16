@@ -1,17 +1,26 @@
 import { NextResponse } from "next/server";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { properties, type EnabledModules } from "@/db/schema";
+import { approvalRequests, properties, type EnabledModules } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
-import { handleApiError, NotFoundError } from "@/lib/errors";
+import { ConflictError, ForbiddenError, handleApiError, NotFoundError } from "@/lib/errors";
 import { archiveProperty } from "@/lib/services/organization";
+
+const MAX_MAKER_CHECKER_THRESHOLD_PAISE = 5_000_000;
 
 const patchSchema = z.object({
   noticePeriodDays: z.number().int().min(0).max(180).optional(),
-  makerCheckerThresholdPaise: z.number().int().min(0).optional(),
-  lateFeePaise: z.number().int().min(0).optional(),
+  makerCheckerThresholdPaise: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_MAKER_CHECKER_THRESHOLD_PAISE)
+    .optional(),
+  lateFeePaise: z.number().int().min(0).max(1_000_000).optional(),
+  reason: z.string().min(3).max(300).optional(),
+  approvalRequestId: z.string().uuid().optional(),
   enabledModules: z
     .object({
       attendance: z.boolean(),
@@ -53,30 +62,134 @@ export async function PATCH(
       ...(body.enabledModules ?? {}),
     };
 
-    const [updated] = await db
-      .update(properties)
-      .set({
-        noticePeriodDays: body.noticePeriodDays ?? property.noticePeriodDays,
-        makerCheckerThresholdPaise:
-          body.makerCheckerThresholdPaise ?? property.makerCheckerThresholdPaise,
-        lateFeePaise: body.lateFeePaise ?? property.lateFeePaise,
-        enabledModules: mergedModules,
-      })
-      .where(eq(properties.id, property.id))
-      .returning();
+    const beforeSafe = {
+      noticePeriodDays: property.noticePeriodDays,
+      makerCheckerThresholdPaise: property.makerCheckerThresholdPaise,
+      lateFeePaise: property.lateFeePaise,
+      enabledModules: property.enabledModules,
+    };
 
-    await writeAuditLog(db, {
-      organizationId: property.organizationId,
-      propertyId: property.id,
-      actorUserId: ctx.userId,
-      actorRole: ctx.activeRole,
-      action: "PROPERTY_SETTINGS_UPDATED",
-      entityType: "Property",
-      entityId: property.id,
-      afterSafe: { enabledModules: mergedModules },
+    const nextNoticePeriodDays = body.noticePeriodDays ?? property.noticePeriodDays;
+    const nextThresholdPaise =
+      body.makerCheckerThresholdPaise ?? property.makerCheckerThresholdPaise;
+    const nextLateFeePaise = body.lateFeePaise ?? property.lateFeePaise;
+
+    const isRaisingThreshold = nextThresholdPaise > property.makerCheckerThresholdPaise;
+
+    const outcome = await db.transaction(async (tx) => {
+      if (isRaisingThreshold) {
+        if (!body.approvalRequestId) {
+          const [req] = await tx
+            .insert(approvalRequests)
+            .values({
+              organizationId: property.organizationId,
+              propertyId: property.id,
+              requestType: "THRESHOLD_CHANGE",
+              targetEntityId: property.id,
+              amountPaise: nextThresholdPaise,
+              reason:
+                body.reason ??
+                `Raise maker-checker threshold for ${property.name} from INR ${(
+                  property.makerCheckerThresholdPaise / 100
+                ).toLocaleString("en-IN")} to INR ${(nextThresholdPaise / 100).toLocaleString("en-IN")}`,
+              requestedByUserId: ctx.userId,
+            })
+            .returning();
+
+          await writeAuditLog(tx, {
+            organizationId: property.organizationId,
+            propertyId: property.id,
+            actorUserId: ctx.userId,
+            actorRole: ctx.activeRole,
+            action: "PROPERTY_THRESHOLD_CHANGE_REQUESTED",
+            entityType: "ApprovalRequest",
+            entityId: req!.id,
+            reason: body.reason ?? "Threshold increase awaiting secondary approval",
+            beforeSafe: {
+              makerCheckerThresholdPaise: property.makerCheckerThresholdPaise,
+            },
+            afterSafe: {
+              requestedThresholdPaise: nextThresholdPaise,
+            },
+          });
+
+          return { pendingApproval: true as const, approvalRequest: req! };
+        }
+
+        const [consumed] = await tx
+          .update(approvalRequests)
+          .set({
+            consumedAt: new Date(),
+            consumedByUserId: ctx.userId,
+          })
+          .where(
+            and(
+              eq(approvalRequests.id, body.approvalRequestId),
+              eq(approvalRequests.organizationId, property.organizationId),
+              eq(approvalRequests.propertyId, property.id),
+              eq(approvalRequests.requestType, "THRESHOLD_CHANGE"),
+              eq(approvalRequests.targetEntityId, property.id),
+              eq(approvalRequests.amountPaise, nextThresholdPaise),
+              eq(approvalRequests.status, "APPROVED"),
+              isNull(approvalRequests.consumedAt)
+            )
+          )
+          .returning();
+
+        if (!consumed) {
+          throw new ConflictError(
+            "Valid, unconsumed THRESHOLD_CHANGE maker-checker approval matching this property and threshold amount is required"
+          );
+        }
+
+        if (
+          !consumed.reviewedByUserId ||
+          consumed.reviewedByUserId === consumed.requestedByUserId
+        ) {
+          throw new ForbiddenError(
+            "Maker-checker violation: requester and approver must be distinct users"
+          );
+        }
+      }
+
+      const [updated] = await tx
+        .update(properties)
+        .set({
+          noticePeriodDays: nextNoticePeriodDays,
+          makerCheckerThresholdPaise: nextThresholdPaise,
+          lateFeePaise: nextLateFeePaise,
+          enabledModules: mergedModules,
+        })
+        .where(eq(properties.id, property.id))
+        .returning();
+
+      await writeAuditLog(tx, {
+        organizationId: property.organizationId,
+        propertyId: property.id,
+        actorUserId: ctx.userId,
+        actorRole: ctx.activeRole,
+        action: "PROPERTY_SETTINGS_UPDATED",
+        entityType: "Property",
+        entityId: property.id,
+        reason: body.reason ?? null,
+        beforeSafe,
+        afterSafe: {
+          noticePeriodDays: updated!.noticePeriodDays,
+          makerCheckerThresholdPaise: updated!.makerCheckerThresholdPaise,
+          lateFeePaise: updated!.lateFeePaise,
+          enabledModules: updated!.enabledModules,
+          approvalRequestId: body.approvalRequestId ?? null,
+        },
+      });
+
+      return { pendingApproval: false as const, property: updated! };
     });
 
-    return NextResponse.json({ property: updated });
+    if (outcome.pendingApproval) {
+      return NextResponse.json(outcome, { status: 202 });
+    }
+
+    return NextResponse.json({ property: outcome.property });
   } catch (error) {
     return handleApiError(error);
   }

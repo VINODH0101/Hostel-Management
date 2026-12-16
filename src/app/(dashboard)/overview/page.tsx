@@ -28,6 +28,10 @@ import {
 import { EmptyState } from "@/components/ui/empty-state";
 import { OccupancyRing } from "@/components/ui/occupancy-ring";
 import { PageHeader } from "@/components/ui/page-header";
+import {
+  PaginationControls,
+  usePagination,
+} from "@/components/ui/pagination-controls";
 import { Select } from "@/components/ui/select";
 import { CardGridSkeleton } from "@/components/ui/skeleton";
 import { StatCard } from "@/components/ui/stat-card";
@@ -40,7 +44,9 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { formatDateIN, formatDateTimeIN } from "@/lib/date";
+import { formatApiErrorMessage, readJsonSafe } from "@/lib/http";
 import { formatINR } from "@/lib/money";
+import { formatStatusLabel } from "@/lib/utils";
 
 type Snapshot = {
   occupancy: {
@@ -92,21 +98,18 @@ export default function OverviewPage() {
     setLoading(true);
     setError(null);
     try {
-      const propRes = await fetch("/api/properties");
-      if (propRes.ok) {
-        const propJson = await propRes.json();
-        setProperties(propJson.properties ?? []);
-      }
-
       const qs = propId ? `?propertyId=${encodeURIComponent(propId)}` : "";
       const res = await fetch(`/api/overview${qs}`);
-      const data = await res.json();
+      const data = await readJsonSafe<{
+        snapshot?: Snapshot;
+        openInvoices?: typeof invoices;
+      }>(res);
       if (!res.ok) {
-        setError(data.error?.message ?? "Failed to load overview");
+        setError(formatApiErrorMessage(data, "Failed to load overview"));
         return;
       }
-      setSnapshot(data.snapshot);
-      setInvoices(data.openInvoices ?? []);
+      if (data?.snapshot) setSnapshot(data.snapshot);
+      setInvoices(data?.openInvoices ?? []);
     } catch {
       setError("Network error refreshing command center.");
     } finally {
@@ -116,23 +119,40 @@ export default function OverviewPage() {
 
   React.useEffect(() => {
     let active = true;
+    fetch("/api/properties")
+      .then(async (propRes) => {
+        if (!active || !propRes.ok) return;
+        const propJson = await readJsonSafe<{ properties?: PropertyItem[] }>(propRes);
+        if (active && propJson?.properties) {
+          setProperties(propJson.properties);
+        }
+      })
+      .catch(() => {
+        // Property switcher falls back gracefully if properties list fails
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    let active = true;
     const qs = selectedPropertyId
       ? `?propertyId=${encodeURIComponent(selectedPropertyId)}`
       : "";
-    Promise.all([fetch("/api/properties"), fetch(`/api/overview${qs}`)])
-      .then(async ([propRes, res]) => {
+    fetch(`/api/overview${qs}`)
+      .then(async (res) => {
         if (!active) return;
-        if (propRes.ok) {
-          const propJson = await propRes.json();
-          setProperties(propJson.properties ?? []);
-        }
-        const data = await res.json();
+        const data = await readJsonSafe<{
+          snapshot?: Snapshot;
+          openInvoices?: typeof invoices;
+        }>(res);
         if (!res.ok) {
-          setError(data.error?.message ?? "Failed to load overview");
+          setError(formatApiErrorMessage(data, "Failed to load overview"));
           return;
         }
-        setSnapshot(data.snapshot);
-        setInvoices(data.openInvoices ?? []);
+        if (data?.snapshot) setSnapshot(data.snapshot);
+        setInvoices(data?.openInvoices ?? []);
       })
       .catch(() => {
         if (active) setError("Network error refreshing command center.");
@@ -145,10 +165,21 @@ export default function OverviewPage() {
     };
   }, [selectedPropertyId]);
 
-  const totalPhysical = snapshot?.occupancy.physicalCapacity || 1;
-  const occPct = Math.round(((snapshot?.occupancy.occupiedCount ?? 0) / totalPhysical) * 100);
-  const resPct = Math.round(((snapshot?.occupancy.reservedCount ?? 0) / totalPhysical) * 100);
-  const vacPct = Math.round(((snapshot?.occupancy.vacantCount ?? 0) / totalPhysical) * 100);
+  const totalSellable = snapshot?.occupancy.sellableCapacity || 0;
+  const occPct =
+    totalSellable > 0
+      ? Math.round(((snapshot?.occupancy.occupiedCount ?? 0) / totalSellable) * 100)
+      : 0;
+  const resPct =
+    totalSellable > 0
+      ? Math.round(((snapshot?.occupancy.reservedCount ?? 0) / totalSellable) * 100)
+      : 0;
+  const vacPct =
+    totalSellable > 0
+      ? Math.round(((snapshot?.occupancy.vacantCount ?? 0) / totalSellable) * 100)
+      : 0;
+
+  const invoicesPager = usePagination(invoices, 8);
 
   return (
     <div className="space-y-6">
@@ -161,9 +192,12 @@ export default function OverviewPage() {
             {properties.length > 0 && (
               <Select
                 aria-label="Filter by property"
-                className="h-9 w-56 text-xs"
+                className="h-9 w-full sm:w-60 text-xs"
                 value={selectedPropertyId}
-                onChange={(e) => setSelectedPropertyId(e.target.value)}
+                onChange={(e) => {
+                  setLoading(true);
+                  setSelectedPropertyId(e.target.value);
+                }}
               >
                 <option value="">All Portfolio Properties</option>
                 {properties.map((p) => (
@@ -264,66 +298,71 @@ export default function OverviewPage() {
                     <div>
                       <CardTitle className="text-base">Bed Capacity</CardTitle>
                       <CardDescription>
-                        Total ({snapshot.occupancy.physicalCapacity}) vs available to rent ({snapshot.occupancy.sellableCapacity}) — cleaning and maintenance beds excluded
+                        {snapshot.occupancy.sellableCapacity} rentable beds of {snapshot.occupancy.physicalCapacity} total (% below based on rentable capacity; cleaning and repairs excluded)
                       </CardDescription>
                     </div>
                     <OccupancyRing percentage={snapshot.occupancy.occupancyRatePct} />
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  <div className="h-3.5 w-full rounded-full bg-muted overflow-hidden flex">
+                  <div className="h-3.5 w-full rounded-full bg-muted/90 overflow-hidden flex ring-1 ring-inset ring-border/40">
                     <div
-                      className="bg-blue-600 transition-all duration-500"
+                      className="bg-gradient-to-r from-indigo-600 to-indigo-500 transition-all duration-500"
                       style={{ width: `${occPct}%` }}
                       title={`Occupied: ${snapshot.occupancy.occupiedCount}`}
                     />
                     <div
-                      className="bg-amber-500 transition-all duration-500"
+                      className="bg-gradient-to-r from-amber-500 to-amber-400 transition-all duration-500"
                       style={{ width: `${resPct}%` }}
                       title={`Reserved: ${snapshot.occupancy.reservedCount}`}
                     />
                     <div
-                      className="bg-emerald-500 transition-all duration-500"
+                      className="bg-gradient-to-r from-emerald-500 to-teal-500 transition-all duration-500"
                       style={{ width: `${vacPct}%` }}
                       title={`Vacant: ${snapshot.occupancy.vacantCount}`}
                     />
                   </div>
-                  <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-5">
+                  <div className="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-5">
                     {[
                       {
                         label: "Occupied",
                         value: snapshot.occupancy.occupiedCount,
                         pct: `${occPct}%`,
-                        dot: "bg-blue-600",
+                        dot: "bg-indigo-600",
+                        tile: "border-indigo-200/70 bg-indigo-50/45 dark:border-indigo-900/50 dark:bg-indigo-950/20",
                       },
                       {
                         label: "Reserved",
                         value: snapshot.occupancy.reservedCount,
                         pct: `${resPct}%`,
                         dot: "bg-amber-500",
+                        tile: "border-amber-200/70 bg-amber-50/45 dark:border-amber-900/50 dark:bg-amber-950/20",
                       },
                       {
                         label: "Vacant",
                         value: snapshot.occupancy.vacantCount,
                         pct: `${vacPct}%`,
                         dot: "bg-emerald-500",
+                        tile: "border-emerald-200/70 bg-emerald-50/45 dark:border-emerald-900/50 dark:bg-emerald-950/20",
                       },
                       {
                         label: "Cleaning",
                         value: snapshot.occupancy.cleaningCount,
                         pct: null,
-                        dot: "bg-purple-500",
+                        dot: "bg-violet-500",
+                        tile: "border-violet-200/70 bg-violet-50/45 dark:border-violet-900/50 dark:bg-violet-950/20",
                       },
                       {
                         label: "Repairs",
                         value: snapshot.occupancy.maintenanceCount,
                         pct: null,
-                        dot: "bg-red-500",
+                        dot: "bg-rose-500",
+                        tile: "border-rose-200/70 bg-rose-50/45 dark:border-rose-900/50 dark:bg-rose-950/20",
                       },
                     ].map((item) => (
                       <div
                         key={item.label}
-                        className="rounded-lg border border-border/60 bg-muted/35 p-2"
+                        className={`rounded-xl border p-2.5 ${item.tile}`}
                       >
                         <span className="flex items-center gap-1.5 text-muted-foreground">
                           <span
@@ -395,7 +434,7 @@ export default function OverviewPage() {
                         href="/checkout"
                         className="group flex items-center gap-3 rounded-xl border border-border/70 p-2.5 transition-all hover:border-primary/30 hover:bg-secondary/40"
                       >
-                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-purple-100 text-purple-700 dark:bg-purple-950/60 dark:text-purple-400">
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-violet-100 text-violet-700 dark:bg-violet-950/60 dark:text-violet-400">
                           <ClipboardCheck className="h-4 w-4" aria-hidden="true" />
                         </span>
                         <span className="min-w-0 flex-1">
@@ -425,7 +464,7 @@ export default function OverviewPage() {
                         href="/maintenance"
                         className="group flex items-center gap-3 rounded-xl border border-border/70 p-2.5 transition-all hover:border-primary/30 hover:bg-secondary/40"
                       >
-                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-400">
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-400">
                           <AlertTriangle className="h-4 w-4" aria-hidden="true" />
                         </span>
                         <span className="min-w-0 flex-1">
@@ -483,6 +522,7 @@ export default function OverviewPage() {
                     }
                   />
                 ) : (
+                  <>
                   <Table>
                     <TableHeader>
                       <TableRow>
@@ -495,7 +535,7 @@ export default function OverviewPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {invoices.slice(0, 8).map((inv) => (
+                      {invoicesPager.pagedItems.map((inv) => (
                         <TableRow key={inv.id}>
                           <TableCell className="font-mono text-xs">
                             {inv.invoiceNumber}
@@ -510,7 +550,7 @@ export default function OverviewPage() {
                                     : "occupied"
                               }
                             >
-                              {inv.status}
+                              {formatStatusLabel(inv.status)}
                             </Badge>
                           </TableCell>
                           <TableCell>{formatDateIN(inv.dueDate)}</TableCell>
@@ -530,6 +570,17 @@ export default function OverviewPage() {
                       ))}
                     </TableBody>
                   </Table>
+                  <PaginationControls
+                    page={invoicesPager.page}
+                    totalPages={invoicesPager.totalPages}
+                    totalItems={invoicesPager.totalItems}
+                    pageSize={invoicesPager.pageSize}
+                    onPageChange={invoicesPager.setPage}
+                    onPageSizeChange={invoicesPager.setPageSize}
+                    pageSizeOptions={[5, 8, 15, 25]}
+                    itemLabel="open invoices"
+                  />
+                  </>
                 )}
               </CardContent>
             </Card>

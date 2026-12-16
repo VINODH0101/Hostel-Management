@@ -8,6 +8,13 @@
       "when": 1797054077143,
       "tag": "0000_conscious_black_tarantula",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797355276395,
+      "tag": "0001_vengeful_lady_vermin",
+      "breakpoints": true
     }
   ]
 }

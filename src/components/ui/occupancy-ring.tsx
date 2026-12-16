@@ -9,6 +9,7 @@ export function OccupancyRing({
   size?: number;
   strokeWidth?: number;
 }) {
+  const gradientId = React.useId();
   const clamped = Math.max(0, Math.min(100, percentage));
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
@@ -20,7 +21,13 @@ export function OccupancyRing({
       style={{ width: size, height: size }}
       aria-label={`Sellable occupancy ${clamped}%`}
     >
-      <svg width={size} height={size} className="-rotate-90">
+      <svg width={size} height={size} className="-rotate-90 drop-shadow-xs">
+        <defs>
+          <linearGradient id={gradientId} x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="#4f46e5" />
+            <stop offset="100%" stopColor="#0d9488" />
+          </linearGradient>
+        </defs>
         <circle
           cx={size / 2}
           cy={size / 2}
@@ -28,19 +35,19 @@ export function OccupancyRing({
           fill="none"
           stroke="currentColor"
           strokeWidth={strokeWidth}
-          className="text-muted"
+          className="text-muted/80"
         />
         <circle
           cx={size / 2}
           cy={size / 2}
           r={radius}
           fill="none"
-          stroke="currentColor"
+          stroke={`url(#${gradientId})`}
           strokeWidth={strokeWidth}
           strokeLinecap="round"
           strokeDasharray={circumference}
           strokeDashoffset={offset}
-          className="text-primary transition-all duration-500 ease-out"
+          className="transition-all duration-500 ease-out"
         />
       </svg>
       <span className="absolute text-sm font-bold tabular-nums text-foreground">

@@ -3,6 +3,10 @@ import { z } from "zod";
 import { db } from "@/db";
 import { requireAuth } from "@/lib/auth/session";
 import { handleApiError } from "@/lib/errors";
+import {
+  notifyPaymentReceiptWhatsApp,
+  resolveAppBaseUrl,
+} from "@/lib/notifications/whatsapp";
 import { verifyOfflinePaymentProof } from "@/lib/services/finance";
 
 const verifySchema = z.object({
@@ -25,7 +29,16 @@ export async function POST(
       body.decision,
       body.reason
     );
-    return NextResponse.json({ payment });
+    const whatsappReceipt =
+      payment.status === "SUCCEEDED"
+        ? await notifyPaymentReceiptWhatsApp(
+            db,
+            resolveAppBaseUrl(request),
+            payment.id
+          ).catch(() => null)
+        : null;
+
+    return NextResponse.json({ payment, whatsappReceipt });
   } catch (error) {
     return handleApiError(error);
   }

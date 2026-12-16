@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { and, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { visitorLogs } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { AppError, handleApiError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import { logVisitorActivity } from "@/lib/services/institutional";
 
 export async function GET(request: Request) {
@@ -18,25 +19,30 @@ export async function GET(request: Request) {
     const url = new URL(request.url);
     const propertyId = ctx.propertyId ?? url.searchParams.get("propertyId");
     const openOnly = url.searchParams.get("openOnly") === "true";
+    const { page, limit, offset } = parsePagination(url, 50, 100);
+
+    const whereClause = and(
+      eq(visitorLogs.organizationId, ctx.organizationId),
+      propertyId ? eq(visitorLogs.propertyId, propertyId) : undefined,
+      openOnly ? inArray(visitorLogs.status, ["CHECKED_IN", "EXPECTED"]) : undefined
+    );
+
+    const [totalRow] = await db
+      .select({ value: count() })
+      .from(visitorLogs)
+      .where(whereClause);
 
     const logs = await db
       .select()
       .from(visitorLogs)
-      .where(
-        propertyId
-          ? and(
-              eq(visitorLogs.organizationId, ctx.organizationId),
-              eq(visitorLogs.propertyId, propertyId)
-            )
-          : eq(visitorLogs.organizationId, ctx.organizationId)
-      )
+      .where(whereClause)
       .orderBy(desc(visitorLogs.createdAt))
-      .limit(50);
+      .limit(limit)
+      .offset(offset);
 
     return NextResponse.json({
-      visitors: openOnly
-        ? logs.filter((v) => v.status === "CHECKED_IN" || v.status === "EXPECTED")
-        : logs,
+      visitors: logs,
+      pagination: buildPaginationMeta(page, limit, Number(totalRow?.value ?? 0)),
     });
   } catch (error) {
     return handleApiError(error);

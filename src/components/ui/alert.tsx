@@ -3,13 +3,13 @@ import { AlertCircle, CheckCircle2, Info, ShieldAlert } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const variantStyles = {
-  info: "border-blue-200 bg-blue-50/70 text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-200",
+  info: "border-indigo-200/80 bg-indigo-50/75 text-indigo-950 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-100",
   success:
-    "border-green-200 bg-green-50/70 text-green-900 dark:border-green-900/60 dark:bg-green-950/40 dark:text-green-200",
+    "border-emerald-200/80 bg-emerald-50/75 text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-100",
   warning:
-    "border-amber-200 bg-amber-50/80 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200",
+    "border-amber-200/80 bg-amber-50/80 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-100",
   destructive:
-    "border-red-200 bg-red-50/80 text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200",
+    "border-rose-200/80 bg-rose-50/80 text-rose-950 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-100",
 } as const;
 
 const variantIcons = {
@@ -35,7 +35,7 @@ export function Alert({
     <div
       role="alert"
       className={cn(
-        "flex items-start gap-3 rounded-lg border p-3.5 text-sm",
+        "flex items-start gap-3 rounded-xl border p-3.5 text-sm shadow-xs",
         variantStyles[variant],
         className
       )}

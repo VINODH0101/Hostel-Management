@@ -1,4 +1,4 @@
-import { and, eq, inArray, lt, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, ne } from "drizzle-orm";
 import type { AppDatabase } from "@/db";
 import {
   announcements,
@@ -8,20 +8,38 @@ import {
   ledgerEntries,
   maintenanceTickets,
   notificationOutbox,
+  organizations,
   payments,
   properties,
   reservationHolds,
   residents,
   roleAssignments,
+  rooms,
   stays,
   ticketEvents,
+  users,
   utilityMeterReadings,
 } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
 import { requirePermission, type AuthContext } from "@/lib/auth/session";
-import { getDaysInMonth, inclusiveDayCount } from "@/lib/date";
+import {
+  formatDateIN,
+  getZonedDateKey,
+  getZonedMonthBounds,
+  inclusiveDayCount,
+} from "@/lib/date";
+import { getEnv } from "@/lib/env";
 import { AppError, ForbiddenError, NotFoundError } from "@/lib/errors";
-import { splitAmountByWeights } from "@/lib/money";
+import { formatINR, splitAmountByWeights } from "@/lib/money";
+import { hasPermission } from "@/lib/rbac/policies";
+import { sendRentDueEmail } from "@/lib/notifications/email";
+import {
+  deliverResidentAlertToPhone,
+  normalizeWhatsAppPhone,
+  runInBatches,
+  sendWhatsAppWithFallback,
+  type WhatsAppReadyBatchItem,
+} from "@/lib/notifications/whatsapp";
 import { generateReferenceCode } from "@/lib/utils";
 import { getPropertyOccupancySummary } from "./beds";
 
@@ -59,13 +77,59 @@ export async function createMaintenanceTicket(
     .limit(1);
   if (!property) throw new NotFoundError("Property not found");
 
+  let resolvedResidentId = input.residentId ?? null;
+
   if (ctx.activeRole === "RESIDENT") {
     requirePermission(ctx, "ticket:create");
+    const [resident] = await dbClient
+      .select()
+      .from(residents)
+      .where(
+        and(
+          eq(residents.userId, ctx.userId),
+          eq(residents.organizationId, property.organizationId)
+        )
+      )
+      .limit(1);
+
+    if (!resident) {
+      throw new ForbiddenError("Resident profile not found for this organization");
+    }
+
+    const [activeStay] = await dbClient
+      .select()
+      .from(stays)
+      .where(and(eq(stays.residentId, resident.id), eq(stays.status, "ACTIVE")))
+      .limit(1);
+
+    const allowedPropertyId = activeStay?.propertyId ?? resident.primaryPropertyId;
+    if (allowedPropertyId !== property.id) {
+      throw new ForbiddenError(
+        "Residents can only log maintenance tickets for their active property"
+      );
+    }
+
+    if (input.residentId && input.residentId !== resident.id) {
+      throw new ForbiddenError("Cannot log tickets on behalf of another resident");
+    }
+
+    resolvedResidentId = resident.id;
   } else {
     requirePermission(ctx, "ticket:create", {
       organizationId: property.organizationId,
       propertyId: property.id,
     });
+  }
+
+  if (input.roomId) {
+    const [room] = await dbClient
+      .select()
+      .from(rooms)
+      .where(eq(rooms.id, input.roomId))
+      .limit(1);
+    if (!room || room.propertyId !== property.id) {
+      throw new ForbiddenError("Selected room does not belong to this property");
+    }
   }
 
   const now = new Date();
@@ -80,7 +144,7 @@ export async function createMaintenanceTicket(
         organizationId: property.organizationId,
         propertyId: property.id,
         roomId: input.roomId ?? null,
-        residentId: input.residentId ?? null,
+        residentId: resolvedResidentId,
         ticketCode: generateReferenceCode("TKT"),
         category: input.category,
         priority: input.priority,
@@ -186,6 +250,11 @@ export async function transitionMaintenanceTicket(
     if (input.nextStatus !== "REOPENED" && input.nextStatus !== "CLOSED") {
       throw new ForbiddenError("Residents can only confirm closure or reopen resolved tickets");
     }
+    if (ticket.status !== "RESOLVED") {
+      throw new ForbiddenError(
+        "Residents can only close or reopen tickets after staff marks them RESOLVED"
+      );
+    }
   } else {
     requirePermission(ctx, "ticket:manage", {
       organizationId: ticket.organizationId,
@@ -242,6 +311,7 @@ export async function publishAnnouncementAndNotify(
     title: string;
     body: string;
     isUrgent?: boolean;
+    sendWhatsApp?: boolean;
   }
 ) {
   requirePermission(ctx, "announcement:manage", {
@@ -250,7 +320,7 @@ export async function publishAnnouncementAndNotify(
   });
   if (!ctx.organizationId) throw new AppError("Organization required", 400);
 
-  return dbClient.transaction(async (tx) => {
+  const created = await dbClient.transaction(async (tx) => {
     const [announcement] = await tx
       .insert(announcements)
       .values({
@@ -288,23 +358,504 @@ export async function publishAnnouncementAndNotify(
       recipients.add(a.userId);
     }
 
-    for (const userId of recipients) {
-      await tx
-        .insert(notificationOutbox)
-        .values({
-          organizationId: ctx.organizationId!,
-          recipientUserId: userId,
-          channel: "IN_APP",
-          dedupKey: `ANNOUNCE:${announcement!.id}:${userId}`,
-          previewTitle: input.isUrgent ? `Urgent Notice` : `Hostel Notice`,
-          safeBody: input.title,
-          status: "SENT",
-        })
-        .onConflictDoNothing();
+    if (!input.sendWhatsApp) {
+      for (const userId of recipients) {
+        await tx
+          .insert(notificationOutbox)
+          .values({
+            organizationId: ctx.organizationId!,
+            recipientUserId: userId,
+            channel: "IN_APP",
+            dedupKey: `ANNOUNCE:${announcement!.id}:${userId}`,
+            previewTitle: input.isUrgent ? `Urgent Notice` : `Hostel Notice`,
+            safeBody: input.title,
+            status: "SENT",
+          })
+          .onConflictDoNothing();
+      }
     }
 
-    return announcement!;
+    return { announcement: announcement!, recipients: Array.from(recipients) };
   });
+
+  if (input.sendWhatsApp) {
+    const includesResidents =
+      input.targetRoles.includes("ALL") || input.targetRoles.includes("RESIDENT");
+
+    const [[org], [propRow], residentRows, userRows, noLoginResidents] =
+      await Promise.all([
+        dbClient
+          .select({
+            whatsappEnabled: organizations.whatsappEnabled,
+            whatsappPhoneNumberId: organizations.whatsappPhoneNumberId,
+            whatsappBusinessNumber: organizations.whatsappBusinessNumber,
+          })
+          .from(organizations)
+          .where(eq(organizations.id, ctx.organizationId!))
+          .limit(1),
+        input.propertyId
+          ? dbClient
+              .select({ name: properties.name })
+              .from(properties)
+              .where(eq(properties.id, input.propertyId))
+              .limit(1)
+          : Promise.resolve([]),
+        created.recipients.length > 0
+          ? dbClient
+              .select({
+                userId: residents.userId,
+                fullName: residents.fullName,
+                phone: residents.phone,
+                whatsappOptIn: residents.whatsappOptIn,
+              })
+              .from(residents)
+              .where(
+                and(
+                  eq(residents.organizationId, ctx.organizationId!),
+                  inArray(residents.userId, created.recipients)
+                )
+              )
+          : Promise.resolve([]),
+        created.recipients.length > 0
+          ? dbClient
+              .select({
+                id: users.id,
+                fullName: users.fullName,
+                phone: users.phone,
+              })
+              .from(users)
+              .where(inArray(users.id, created.recipients))
+          : Promise.resolve([]),
+        includesResidents
+          ? dbClient
+              .select({
+                id: residents.id,
+                fullName: residents.fullName,
+                phone: residents.phone,
+                email: residents.email,
+                whatsappOptIn: residents.whatsappOptIn,
+              })
+              .from(residents)
+              .where(
+                and(
+                  eq(residents.organizationId, ctx.organizationId!),
+                  isNull(residents.userId),
+                  input.propertyId
+                    ? eq(residents.primaryPropertyId, input.propertyId)
+                    : undefined
+                )
+              )
+          : Promise.resolve([]),
+      ]);
+
+    const residentByUser = new Map<
+      string,
+      { fullName: string; phone: string | null; whatsappOptIn: boolean }
+    >();
+    for (const row of residentRows) {
+      if (row.userId) {
+        residentByUser.set(row.userId, {
+          fullName: row.fullName,
+          phone: row.phone,
+          whatsappOptIn: row.whatsappOptIn,
+        });
+      }
+    }
+
+    const userById = new Map(userRows.map((u) => [u.id, u]));
+    const scopeName = propRow?.name ?? "Hostel Management";
+    const fullNoticeText = `${input.isUrgent ? "URGENT NOTICE" : "Notice"} (${scopeName}): ${input.title}\n\n${input.body}`;
+    const noticeTemplateName = getEnv().WHATSAPP_NOTICE_TEMPLATE_NAME?.trim() || null;
+
+    let whatsappSentCount = 0;
+    let fallbackInAppCount = 0;
+    let skippedOptOutCount = 0;
+    let invalidPhoneCount = 0;
+    const whatsappReadyLinks: WhatsAppReadyBatchItem[] = [];
+
+    await runInBatches(created.recipients, 5, async (userId) => {
+      const residentInfo = residentByUser.get(userId);
+      const userInfo = userById.get(userId);
+      const effectivePhone = residentInfo?.phone ?? userInfo?.phone ?? null;
+      const effectiveOptIn = residentInfo ? residentInfo.whatsappOptIn : true;
+      const recipientName = residentInfo?.fullName ?? userInfo?.fullName ?? "Recipient";
+      const validPhone = normalizeWhatsAppPhone(effectivePhone);
+
+      if (validPhone && effectivePhone) {
+        const res = await sendWhatsAppWithFallback(dbClient, {
+          organizationId: ctx.organizationId!,
+          recipientUserId: userId,
+          recipientPhone: effectivePhone,
+          whatsappOptIn: effectiveOptIn,
+          dedupKey: `ANNOUNCE:${created.announcement.id}:${userId}`,
+          previewTitle: input.isUrgent ? "Urgent Notice" : "Hostel Notice",
+          safeBody: input.title,
+          whatsappTextOverride: fullNoticeText,
+          whatsappTemplate: noticeTemplateName
+            ? {
+                name: noticeTemplateName,
+                bodyParams: [scopeName, input.title, input.body],
+              }
+            : null,
+          orgWhatsApp: org ?? null,
+        });
+        if (res.deliveredVia === "WHATSAPP") whatsappSentCount++;
+        else if (res.deliveredVia === "IN_APP_FALLBACK") {
+          fallbackInAppCount++;
+          if (effectiveOptIn === false) skippedOptOutCount++;
+        }
+        if (res.manualWaUrl) {
+          whatsappReadyLinks.push({
+            residentName: recipientName,
+            phone: effectivePhone,
+            messageText: fullNoticeText,
+            manualWaUrl: res.manualWaUrl,
+            deliveredVia: res.deliveredVia,
+            reason: res.fallbackReason,
+          });
+        }
+      } else {
+        invalidPhoneCount++;
+        await dbClient
+          .insert(notificationOutbox)
+          .values({
+            organizationId: ctx.organizationId!,
+            recipientUserId: userId,
+            channel: "IN_APP",
+            dedupKey: `ANNOUNCE:${created.announcement.id}:${userId}`,
+            previewTitle: input.isUrgent ? `Urgent Notice` : `Hostel Notice`,
+            safeBody: input.title,
+            status: "FALLBACK_IN_APP",
+            failureReason: "Recipient has no valid WhatsApp phone on file; delivered via in-app notice",
+          })
+          .onConflictDoNothing();
+        fallbackInAppCount++;
+      }
+    });
+
+    await runInBatches(noLoginResidents, 5, async (r) => {
+      if (r.whatsappOptIn === false) {
+        skippedOptOutCount++;
+        return;
+      }
+      const validPhone = normalizeWhatsAppPhone(r.phone);
+      if (!validPhone) {
+        invalidPhoneCount++;
+        return;
+      }
+      const res = await deliverResidentAlertToPhone(dbClient, {
+        organizationId: ctx.organizationId!,
+        residentUserId: null,
+        phone: r.phone,
+        whatsappOptIn: r.whatsappOptIn,
+        dedupKey: `ANNOUNCE_RES:${created.announcement.id}:${r.id}`,
+        previewTitle: input.isUrgent ? "Urgent Notice" : "Hostel Notice",
+        safeBody: input.title,
+        whatsappText: fullNoticeText,
+        whatsappTemplate: noticeTemplateName
+          ? {
+              name: noticeTemplateName,
+              bodyParams: [scopeName, input.title, input.body],
+            }
+          : null,
+        orgWhatsApp: org ?? null,
+      });
+
+      if (res.deliveredVia === "WHATSAPP") {
+        whatsappSentCount++;
+      } else {
+        fallbackInAppCount++;
+      }
+      if (res.manualWaUrl) {
+        whatsappReadyLinks.push({
+          residentId: r.id,
+          residentName: r.fullName,
+          phone: r.phone,
+          email: r.email,
+          messageText: fullNoticeText,
+          manualWaUrl: res.manualWaUrl,
+          deliveredVia: res.deliveredVia,
+          reason: res.fallbackReason,
+        });
+      }
+    });
+
+    return {
+      ...created.announcement,
+      whatsappStats: {
+        totalTargeted: created.recipients.length + noLoginResidents.length,
+        whatsappSentCount,
+        fallbackInAppCount,
+        skippedOptOutCount,
+        invalidPhoneCount,
+        whatsappReadyLinks,
+      },
+    };
+  }
+
+  return created.announcement;
+}
+
+export async function dispatchBulkRentDueReminders(
+  dbClient: AppDatabase,
+  ctx: AuthContext,
+  input: {
+    propertyId?: string | null;
+    scope?: "ALL_UNPAID" | "OVERDUE_ONLY";
+    invoiceIds?: string[];
+    includeEmail?: boolean;
+    appBaseUrl?: string;
+    eventDate?: Date;
+  }
+) {
+  if (!ctx.organizationId) throw new AppError("Organization required", 400);
+
+  const scope = input.scope ?? "ALL_UNPAID";
+  const eventDate = input.eventDate ?? new Date();
+  const canSendBulkReminders =
+    hasPermission(ctx.activeRole, "announcement:manage") ||
+    hasPermission(ctx.activeRole, "invoice:generate");
+
+  if (!canSendBulkReminders) {
+    throw new ForbiddenError("Not authorized to dispatch bulk rent reminders");
+  }
+
+  let targetOrgId = ctx.organizationId;
+  if (input.propertyId) {
+    const [property] = await dbClient
+      .select()
+      .from(properties)
+      .where(eq(properties.id, input.propertyId))
+      .limit(1);
+    if (!property) throw new NotFoundError("Property not found");
+    if (ctx.activeRole !== "PLATFORM_SUPER_ADMIN" && property.organizationId !== ctx.organizationId) {
+      throw new ForbiddenError("Cross-organization property reminder denied");
+    }
+    if (ctx.propertyId && ctx.propertyId !== property.id) {
+      throw new ForbiddenError("Cross-property reminder denied");
+    }
+    targetOrgId = property.organizationId;
+  }
+
+  const effectivePropertyId = ctx.propertyId ?? input.propertyId ?? null;
+
+  const [org] = await dbClient
+    .select({
+      whatsappEnabled: organizations.whatsappEnabled,
+      whatsappPhoneNumberId: organizations.whatsappPhoneNumberId,
+      whatsappBusinessNumber: organizations.whatsappBusinessNumber,
+    })
+    .from(organizations)
+    .where(eq(organizations.id, targetOrgId))
+    .limit(1);
+
+  const invoiceFilters = [
+    eq(invoices.organizationId, targetOrgId),
+    inArray(invoices.status, ["ISSUED", "PARTIAL"]),
+  ];
+  if (effectivePropertyId) {
+    invoiceFilters.push(eq(invoices.propertyId, effectivePropertyId));
+  }
+  if (scope === "OVERDUE_ONLY") {
+    invoiceFilters.push(lt(invoices.dueDate, eventDate));
+  }
+  if (input.invoiceIds && input.invoiceIds.length > 0) {
+    invoiceFilters.push(inArray(invoices.id, input.invoiceIds));
+  }
+
+  const candidateRows = await dbClient
+    .select({
+      invoiceId: invoices.id,
+      invoiceNumber: invoices.invoiceNumber,
+      cycleKey: invoices.cycleKey,
+      totalPaise: invoices.totalPaise,
+      paidPaise: invoices.paidPaise,
+      dueDate: invoices.dueDate,
+      residentId: residents.id,
+      residentUserId: residents.userId,
+      residentName: residents.fullName,
+      phone: residents.phone,
+      email: residents.email,
+      whatsappOptIn: residents.whatsappOptIn,
+      onboardingToken: residents.onboardingToken,
+      onboardingStatus: residents.onboardingStatus,
+      propertyName: properties.name,
+      propertyTimezone: properties.timezone,
+    })
+    .from(invoices)
+    .innerJoin(residents, eq(invoices.residentId, residents.id))
+    .innerJoin(properties, eq(invoices.propertyId, properties.id))
+    .where(and(...invoiceFilters));
+
+  const unpaidRows = candidateRows.filter((r) => r.totalPaise - r.paidPaise > 0);
+
+  const env = getEnv();
+  const cleanBase = (input.appBaseUrl ?? env.NEXT_PUBLIC_APP_URL).replace(/\/$/, "");
+  const rentTemplateName = env.WHATSAPP_RENT_TEMPLATE_NAME?.trim() || null;
+  const merchantUpiVpa = env.MERCHANT_UPI_VPA?.trim() || null;
+
+  let sentCount = 0;
+  let deduplicatedCount = 0;
+  let whatsappSentCount = 0;
+  let fallbackInAppCount = 0;
+  let emailSentCount = 0;
+  let skippedOptOutCount = 0;
+  const whatsappReadyLinks: WhatsAppReadyBatchItem[] = [];
+
+  await runInBatches(unpaidRows, 5, async (row) => {
+    const duePaise = Math.max(0, row.totalPaise - row.paidPaise);
+    const amountFormatted = formatINR(duePaise);
+    const dueDateFormatted = formatDateIN(row.dueDate);
+    const isOverdue = row.dueDate.getTime() < eventDate.getTime();
+    const dateKey = getZonedDateKey(eventDate, row.propertyTimezone);
+    const dedupPrefix =
+      scope === "OVERDUE_ONLY" ? "OVERDUE_REMINDER" : "RENT_DUE_REMINDER";
+    const dedupKey = `${dedupPrefix}:${row.invoiceId}:${dateKey}`;
+
+    const actionLink = row.residentUserId
+      ? `${cleanBase}/portal`
+      : row.onboardingToken && row.onboardingStatus !== "VERIFIED"
+        ? `${cleanBase}/onboarding/${row.onboardingToken}`
+        : `${cleanBase}/portal`;
+
+    const statusLine = isOverdue ? "Overdue Payment Reminder" : "Monthly Rent Due Reminder";
+    const upiHint = merchantUpiVpa ? `\nMerchant UPI ID: ${merchantUpiVpa}` : "";
+    const whatsappText = `${statusLine} — ${row.propertyName}\n\nHello ${row.residentName}, invoice ${row.invoiceNumber} (${row.cycleKey}) has a pending balance of ${amountFormatted} (${isOverdue ? "was due" : "due by"} ${dueDateFormatted}).\n\nPay online via UPI & download receipt:\n${actionLink}${upiHint}\n\nPlease ignore if already paid.`;
+
+    const templatePayload = rentTemplateName
+      ? {
+          name: rentTemplateName,
+          bodyParams: [
+            row.residentName,
+            row.propertyName,
+            amountFormatted,
+            row.cycleKey,
+            dueDateFormatted,
+            actionLink,
+          ],
+        }
+      : null;
+
+    if (row.whatsappOptIn === false) {
+      skippedOptOutCount++;
+    }
+
+    if (row.residentUserId) {
+      const dispatch = await sendWhatsAppWithFallback(dbClient, {
+        organizationId: targetOrgId,
+        recipientUserId: row.residentUserId,
+        recipientPhone: row.phone,
+        whatsappOptIn: row.whatsappOptIn,
+        dedupKey,
+        previewTitle: isOverdue
+          ? "Payment reminder from accommodation office"
+          : `Rent due reminder (${row.cycleKey})`,
+        safeBody: `Invoice ${row.invoiceNumber} has a pending balance of ${amountFormatted}. Please check your resident portal for details.`,
+        whatsappTextOverride: whatsappText,
+        whatsappTemplate: templatePayload,
+        previewUrl: true,
+        orgWhatsApp: org ?? null,
+      });
+
+      if (dispatch.deliveredVia === "DEDUPLICATED") {
+        deduplicatedCount++;
+        return;
+      }
+
+      sentCount++;
+      if (dispatch.deliveredVia === "WHATSAPP") {
+        whatsappSentCount++;
+      } else if (dispatch.deliveredVia === "IN_APP_FALLBACK") {
+        fallbackInAppCount++;
+      }
+
+      if (dispatch.manualWaUrl) {
+        whatsappReadyLinks.push({
+          residentId: row.residentId,
+          invoiceId: row.invoiceId,
+          residentName: row.residentName,
+          phone: row.phone,
+          email: row.email,
+          invoiceNumber: row.invoiceNumber,
+          amountFormatted,
+          dueDateFormatted,
+          isOverdue,
+          messageText: whatsappText,
+          manualWaUrl: dispatch.manualWaUrl,
+          deliveredVia: dispatch.deliveredVia,
+          reason: dispatch.fallbackReason,
+        });
+      }
+    } else {
+      const res = await deliverResidentAlertToPhone(dbClient, {
+        organizationId: targetOrgId,
+        residentUserId: null,
+        phone: row.phone,
+        whatsappOptIn: row.whatsappOptIn,
+        dedupKey,
+        previewTitle: statusLine,
+        safeBody: `Invoice ${row.invoiceNumber} has a pending balance of ${amountFormatted}.`,
+        whatsappText,
+        whatsappTemplate: templatePayload,
+        previewUrl: true,
+        orgWhatsApp: org ?? null,
+      });
+
+      if (res.deliveredVia !== "SKIPPED_NO_CONSENT") {
+        sentCount++;
+      }
+      if (res.deliveredVia === "WHATSAPP") {
+        whatsappSentCount++;
+      } else if (res.deliveredVia !== "SKIPPED_NO_CONSENT") {
+        fallbackInAppCount++;
+      }
+
+      if (res.manualWaUrl) {
+        whatsappReadyLinks.push({
+          residentId: row.residentId,
+          invoiceId: row.invoiceId,
+          residentName: row.residentName,
+          phone: row.phone,
+          email: row.email,
+          invoiceNumber: row.invoiceNumber,
+          amountFormatted,
+          dueDateFormatted,
+          isOverdue,
+          messageText: whatsappText,
+          manualWaUrl: res.manualWaUrl,
+          deliveredVia: res.deliveredVia,
+          reason: res.fallbackReason,
+        });
+      }
+    }
+
+    if (input.includeEmail && row.email) {
+      const emailRes = await sendRentDueEmail({
+        to: row.email,
+        fullName: row.residentName,
+        propertyName: row.propertyName,
+        invoiceNumber: row.invoiceNumber,
+        cycleKey: row.cycleKey,
+        dueAmountFormatted: amountFormatted,
+        dueDateFormatted,
+        actionUrl: actionLink,
+        isOverdue,
+      });
+      if (emailRes.sent) emailSentCount++;
+    }
+  });
+
+  return {
+    sentCount,
+    deduplicatedCount,
+    totalOverdue: unpaidRows.length,
+    totalMatched: unpaidRows.length,
+    whatsappSentCount,
+    fallbackInAppCount,
+    emailSentCount,
+    skippedOptOutCount,
+    whatsappReadyLinks,
+  };
 }
 
 export async function dispatchOverdueReminders(
@@ -313,62 +864,11 @@ export async function dispatchOverdueReminders(
   propertyId: string,
   eventDate = new Date()
 ) {
-  const [property] = await dbClient
-    .select()
-    .from(properties)
-    .where(eq(properties.id, propertyId))
-    .limit(1);
-  if (!property) throw new NotFoundError("Property not found");
-
-  requirePermission(ctx, "announcement:manage", {
-    organizationId: property.organizationId,
-    propertyId: property.id,
+  return dispatchBulkRentDueReminders(dbClient, ctx, {
+    propertyId,
+    scope: "OVERDUE_ONLY",
+    eventDate,
   });
-
-  const dateKey = eventDate.toISOString().slice(0, 10);
-  const overdueInvoices = await dbClient
-    .select()
-    .from(invoices)
-    .where(
-      and(
-        eq(invoices.propertyId, property.id),
-        inArray(invoices.status, ["ISSUED", "PARTIAL"]),
-        lt(invoices.dueDate, eventDate)
-      )
-    );
-
-  let sentCount = 0;
-  let deduplicatedCount = 0;
-
-  for (const inv of overdueInvoices) {
-    const [resident] = await dbClient
-      .select()
-      .from(residents)
-      .where(eq(residents.id, inv.residentId))
-      .limit(1);
-
-    if (!resident?.userId) continue;
-
-    const dedupKey = `OVERDUE_REMINDER:${inv.id}:${dateKey}`;
-    const inserted = await dbClient
-      .insert(notificationOutbox)
-      .values({
-        organizationId: property.organizationId,
-        recipientUserId: resident.userId,
-        channel: "WHATSAPP",
-        dedupKey,
-        previewTitle: "Payment reminder from accommodation office",
-        safeBody: `Invoice ${inv.invoiceNumber} has a pending balance. Please check your resident portal for details.`,
-        status: "SENT",
-      })
-      .onConflictDoNothing()
-      .returning();
-
-    if (inserted.length > 0) sentCount++;
-    else deduplicatedCount++;
-  }
-
-  return { sentCount, deduplicatedCount, totalOverdue: overdueInvoices.length };
 }
 
 export async function recordMeterReadingAndSplitBill(
@@ -459,13 +959,11 @@ export async function recordMeterReadingAndSplitBill(
       const [yrStr, moStr] = input.billingPeriodKey.split("-");
       const yr = Number(yrStr) || new Date().getUTCFullYear();
       const mo = Number(moStr) || new Date().getUTCMonth() + 1;
-      const daysInPeriod = getDaysInMonth(yr, mo);
-      const periodStart = new Date(Date.UTC(yr, mo - 1, 1));
-      const periodEnd = new Date(Date.UTC(yr, mo - 1, daysInPeriod));
+      const { periodStart, periodEnd } = getZonedMonthBounds(yr, mo, property.timezone);
 
       const weights = activeStays.map((s) => {
         const effStart = s.billingStartDate > periodStart ? s.billingStartDate : periodStart;
-        return Math.max(1, inclusiveDayCount(effStart, periodEnd));
+        return Math.max(1, inclusiveDayCount(effStart, periodEnd, property.timezone));
       });
 
       const shares = splitAmountByWeights(totalChargePaise, weights);
@@ -525,94 +1023,106 @@ export async function getCommandCenterSnapshot(
   if (!ctx.organizationId) throw new AppError("Organization required", 400);
   const effectivePropertyId = ctx.propertyId ?? propertyId;
 
-  const occupancy = await getPropertyOccupancySummary(
-    dbClient,
-    ctx.organizationId,
-    effectivePropertyId
-  );
+  requirePermission(ctx, "overview:read", {
+    organizationId: ctx.organizationId,
+    propertyId: effectivePropertyId ?? null,
+  });
 
   const now = new Date();
-  const overdueInvoices = await dbClient
-    .select()
-    .from(invoices)
-    .where(
+  const [
+    occupancy,
+    overdueInvoices,
+    openTickets,
+    activeHolds,
+    pendingCheckouts,
+    pendingProofs,
+  ] = await Promise.all([
+    getPropertyOccupancySummary(
+      dbClient,
+      ctx.organizationId,
       effectivePropertyId
-        ? and(
-            eq(invoices.organizationId, ctx.organizationId),
-            eq(invoices.propertyId, effectivePropertyId),
-            inArray(invoices.status, ["ISSUED", "PARTIAL"]),
-            lt(invoices.dueDate, now)
-          )
-        : and(
-            eq(invoices.organizationId, ctx.organizationId),
-            inArray(invoices.status, ["ISSUED", "PARTIAL"]),
-            lt(invoices.dueDate, now)
-          )
-    );
-
-  const openTickets = await dbClient
-    .select()
-    .from(maintenanceTickets)
-    .where(
-      effectivePropertyId
-        ? and(
-            eq(maintenanceTickets.organizationId, ctx.organizationId),
-            eq(maintenanceTickets.propertyId, effectivePropertyId),
-            ne(maintenanceTickets.status, "CLOSED")
-          )
-        : and(
-            eq(maintenanceTickets.organizationId, ctx.organizationId),
-            ne(maintenanceTickets.status, "CLOSED")
-          )
-    );
-
-  const activeHolds = await dbClient
-    .select()
-    .from(reservationHolds)
-    .where(
-      effectivePropertyId
-        ? and(
-            eq(reservationHolds.organizationId, ctx.organizationId),
-            eq(reservationHolds.propertyId, effectivePropertyId),
-            eq(reservationHolds.status, "ACTIVE")
-          )
-        : and(
-            eq(reservationHolds.organizationId, ctx.organizationId),
-            eq(reservationHolds.status, "ACTIVE")
-          )
-    );
-
-  const pendingCheckouts = await dbClient
-    .select()
-    .from(checkoutNotices)
-    .where(
-      effectivePropertyId
-        ? and(
-            eq(checkoutNotices.organizationId, ctx.organizationId),
-            eq(checkoutNotices.propertyId, effectivePropertyId),
-            ne(checkoutNotices.status, "COMPLETED")
-          )
-        : and(
-            eq(checkoutNotices.organizationId, ctx.organizationId),
-            ne(checkoutNotices.status, "COMPLETED")
-          )
-    );
-
-  const pendingProofs = await dbClient
-    .select()
-    .from(payments)
-    .where(
-      effectivePropertyId
-        ? and(
-            eq(payments.organizationId, ctx.organizationId),
-            eq(payments.propertyId, effectivePropertyId),
-            eq(payments.status, "PENDING_VERIFICATION")
-          )
-        : and(
-            eq(payments.organizationId, ctx.organizationId),
-            eq(payments.status, "PENDING_VERIFICATION")
-          )
-    );
+    ),
+    dbClient
+      .select({
+        totalPaise: invoices.totalPaise,
+        paidPaise: invoices.paidPaise,
+      })
+      .from(invoices)
+      .where(
+        effectivePropertyId
+          ? and(
+              eq(invoices.organizationId, ctx.organizationId),
+              eq(invoices.propertyId, effectivePropertyId),
+              inArray(invoices.status, ["ISSUED", "PARTIAL"]),
+              lt(invoices.dueDate, now)
+            )
+          : and(
+              eq(invoices.organizationId, ctx.organizationId),
+              inArray(invoices.status, ["ISSUED", "PARTIAL"]),
+              lt(invoices.dueDate, now)
+            )
+      ),
+    dbClient
+      .select({ priority: maintenanceTickets.priority })
+      .from(maintenanceTickets)
+      .where(
+        effectivePropertyId
+          ? and(
+              eq(maintenanceTickets.organizationId, ctx.organizationId),
+              eq(maintenanceTickets.propertyId, effectivePropertyId),
+              ne(maintenanceTickets.status, "CLOSED")
+            )
+          : and(
+              eq(maintenanceTickets.organizationId, ctx.organizationId),
+              ne(maintenanceTickets.status, "CLOSED")
+            )
+      ),
+    dbClient
+      .select({ id: reservationHolds.id })
+      .from(reservationHolds)
+      .where(
+        effectivePropertyId
+          ? and(
+              eq(reservationHolds.organizationId, ctx.organizationId),
+              eq(reservationHolds.propertyId, effectivePropertyId),
+              eq(reservationHolds.status, "ACTIVE")
+            )
+          : and(
+              eq(reservationHolds.organizationId, ctx.organizationId),
+              eq(reservationHolds.status, "ACTIVE")
+            )
+      ),
+    dbClient
+      .select({ status: checkoutNotices.status })
+      .from(checkoutNotices)
+      .where(
+        effectivePropertyId
+          ? and(
+              eq(checkoutNotices.organizationId, ctx.organizationId),
+              eq(checkoutNotices.propertyId, effectivePropertyId),
+              ne(checkoutNotices.status, "COMPLETED")
+            )
+          : and(
+              eq(checkoutNotices.organizationId, ctx.organizationId),
+              ne(checkoutNotices.status, "COMPLETED")
+            )
+      ),
+    dbClient
+      .select({ id: payments.id })
+      .from(payments)
+      .where(
+        effectivePropertyId
+          ? and(
+              eq(payments.organizationId, ctx.organizationId),
+              eq(payments.propertyId, effectivePropertyId),
+              eq(payments.status, "PENDING_VERIFICATION")
+            )
+          : and(
+              eq(payments.organizationId, ctx.organizationId),
+              eq(payments.status, "PENDING_VERIFICATION")
+            )
+      ),
+  ]);
 
   return {
     occupancy,

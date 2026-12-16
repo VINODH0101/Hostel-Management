@@ -101,8 +101,10 @@ export const notificationOutbox = pgTable(
     dedupKey: text("dedup_key").notNull(),
     previewTitle: text("preview_title").notNull(),
     safeBody: text("safe_body").notNull(),
-    status: text("status").notNull().default("SENT"), // QUEUED | SENT | FAILED | SKIPPED_NO_CONSENT
+    status: text("status").notNull().default("SENT"), // QUEUED | SENT | FAILED | SKIPPED_NO_CONSENT | FALLBACK_IN_APP
     failureReason: text("failure_reason"),
+    externalMessageId: text("external_message_id"),
+    deliveryMetadata: jsonb("delivery_metadata").$type<Record<string, unknown> | null>(),
     readAt: timestamp("read_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },

@@ -74,7 +74,7 @@ export async function createUserSession(
   preferredAssignmentId?: string,
   userAgent?: string,
   dbClient: AppDatabase = db
-): Promise<{ token: string; sessionId: string }> {
+): Promise<{ token: string; sessionId: string; activeRole: RoleType }> {
   const [user] = await dbClient
     .select()
     .from(users)
@@ -129,7 +129,7 @@ export async function createUserSession(
     tokenVersion: user.tokenVersion,
   });
 
-  return { token, sessionId: session.id };
+  return { token, sessionId: session.id, activeRole: chosen.role };
 }
 
 export async function resolveAuthFromToken(
@@ -146,26 +146,37 @@ export async function resolveAuthFromToken(
     }
 
     const now = new Date();
-    const [session] = await dbClient
-      .select()
-      .from(userSessions)
-      .where(
-        and(
-          eq(userSessions.id, sessionId),
-          eq(userSessions.userId, userId),
-          isNull(userSessions.revokedAt),
-          gt(userSessions.expiresAt, now)
+    const [[session], [user], assignments] = await Promise.all([
+      dbClient
+        .select()
+        .from(userSessions)
+        .where(
+          and(
+            eq(userSessions.id, sessionId),
+            eq(userSessions.userId, userId),
+            isNull(userSessions.revokedAt),
+            gt(userSessions.expiresAt, now)
+          )
         )
-      )
-      .limit(1);
+        .limit(1),
+      dbClient
+        .select()
+        .from(users)
+        .where(and(eq(users.id, userId), eq(users.isActive, true)))
+        .limit(1),
+      dbClient
+        .select()
+        .from(roleAssignments)
+        .where(
+          and(
+            eq(roleAssignments.userId, userId),
+            eq(roleAssignments.isActive, true),
+            isNull(roleAssignments.revokedAt)
+          )
+        ),
+    ]);
 
     if (!session) return null;
-
-    const [user] = await dbClient
-      .select()
-      .from(users)
-      .where(and(eq(users.id, userId), eq(users.isActive, true)))
-      .limit(1);
 
     if (
       !user ||
@@ -174,17 +185,6 @@ export async function resolveAuthFromToken(
     ) {
       return null;
     }
-
-    const assignments = await dbClient
-      .select()
-      .from(roleAssignments)
-      .where(
-        and(
-          eq(roleAssignments.userId, user.id),
-          eq(roleAssignments.isActive, true),
-          isNull(roleAssignments.revokedAt)
-        )
-      );
 
     if (assignments.length === 0) return null;
 

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { requireAuth } from "@/lib/auth/session";
 import { AppError, handleApiError } from "@/lib/errors";
+import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import {
   createHealthSafeguardingRecord,
   listHealthSafeguardingRecords,
@@ -15,15 +16,20 @@ export async function GET(request: Request) {
     const propertyId = ctx.propertyId ?? url.searchParams.get("propertyId");
     if (!propertyId) throw new AppError("propertyId required", 400);
 
+    const { page, limit, offset } = parsePagination(url, 50, 100);
     const justification =
       url.searchParams.get("justification") ?? "Authorized officer review";
-    const cases = await listHealthSafeguardingRecords(
+    const allCases = await listHealthSafeguardingRecords(
       db,
       ctx,
       propertyId,
       justification
     );
-    return NextResponse.json({ cases });
+    const cases = allCases.slice(offset, offset + limit);
+    return NextResponse.json({
+      cases,
+      pagination: buildPaginationMeta(page, limit, allCases.length),
+    });
   } catch (error) {
     return handleApiError(error);
   }

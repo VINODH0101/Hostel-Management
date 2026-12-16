@@ -18,9 +18,18 @@ import {
 } from "@/components/ui/dialog";
 import { EmptyState } from "@/components/ui/empty-state";
 import { PageHeader } from "@/components/ui/page-header";
+import {
+  PaginationControls,
+  usePagination,
+  type ServerPaginationMeta,
+} from "@/components/ui/pagination-controls";
 import { CardGridSkeleton } from "@/components/ui/skeleton";
 import { StatCard } from "@/components/ui/stat-card";
 import { PriorityBadge } from "@/components/status-badge";
+import {
+  ActionFeedback,
+  type FeedbackState,
+} from "@/components/ui/action-feedback";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,6 +41,7 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { formatDateTimeIN } from "@/lib/date";
+import { formatApiErrorMessage, readJsonSafe, toErrorMessage } from "@/lib/http";
 import { formatStatusLabel } from "@/lib/utils";
 
 export default function MaintenancePage() {
@@ -65,58 +75,99 @@ export default function MaintenancePage() {
     description: "",
   });
   const [error, setError] = React.useState<string | null>(null);
-  const [message, setMessage] = React.useState<string | null>(null);
+  const [createError, setCreateError] = React.useState<string | null>(null);
+  const [queueFeedback, setQueueFeedback] = React.useState<FeedbackState>(null);
   const [loading, setLoading] = React.useState(true);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [statusFilter, setStatusFilter] = React.useState("ALL");
   const [search, setSearch] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [ticketsMeta, setTicketsMeta] = React.useState<ServerPaginationMeta | null>(null);
 
-  const load = React.useCallback(async () => {
-    const res = await fetch("/api/tickets");
-    if (res.ok) {
-      const json = await res.json();
-      setTickets(json.tickets ?? []);
-      setEvents(json.events ?? []);
+  const load = React.useCallback(async (batchPage = 1) => {
+    try {
+      const qs = batchPage > 1 ? `?limit=100&page=${batchPage}` : "?limit=100";
+      const res = await fetch(`/api/tickets${qs}`);
+      if (res.ok) {
+        const json = await readJsonSafe<{
+          tickets?: typeof tickets;
+          events?: typeof events;
+          pagination?: ServerPaginationMeta;
+        }>(res);
+        if (json) {
+          setTickets(json.tickets ?? []);
+          setEvents(json.events ?? []);
+          setTicketsMeta(json.pagination ?? null);
+        }
+      }
+    } catch (err) {
+      setError(toErrorMessage(err, "Unable to load tickets"));
     }
   }, []);
 
   React.useEffect(() => {
     let active = true;
-    (async () => {
-      const pRes = await fetch("/api/properties");
-      if (!active) return;
-      if (pRes.ok) {
-        const list = (await pRes.json()).properties ?? [];
-        setProperties(list);
-        if (list.length > 0) setPropertyId(list[0].id);
-      }
-      await load();
-    })().finally(() => {
-      if (active) setLoading(false);
-    });
+    Promise.all([fetch("/api/properties"), fetch("/api/tickets?limit=100")])
+      .then(async ([pRes, tRes]) => {
+        if (!active) return;
+        const [pJson, tJson] = await Promise.all([
+          pRes.ok ? readJsonSafe<{ properties?: typeof properties }>(pRes) : null,
+          tRes.ok
+            ? readJsonSafe<{
+                tickets?: typeof tickets;
+                events?: typeof events;
+                pagination?: ServerPaginationMeta;
+              }>(tRes)
+            : null,
+        ]);
+        if (!active) return;
+        if (pJson) {
+          const list = pJson.properties ?? [];
+          setProperties(list);
+          if (list.length > 0) setPropertyId(list[0]!.id);
+        }
+        if (tJson) {
+          setTickets(tJson.tickets ?? []);
+          setEvents(tJson.events ?? []);
+          setTicketsMeta(tJson.pagination ?? null);
+        }
+      })
+      .catch(() => {
+        if (active) setError("Unable to load maintenance tickets right now.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
     return () => {
       active = false;
     };
-  }, [load]);
+  }, []);
 
   async function createTicket(e: React.FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setError(null);
+    setCreateError(null);
+    setQueueFeedback(null);
     try {
       const res = await fetch("/api/tickets", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ propertyId, ...form }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error?.message ?? "Ticket creation failed");
+      const json = await readJsonSafe<{ ticket?: { ticketCode?: string } }>(res);
+      if (!res.ok) {
+        setCreateError(formatApiErrorMessage(json, "Ticket creation failed"));
+        return;
+      }
       setForm({ category: "PLUMBING", priority: "MEDIUM", title: "", description: "" });
-      setMessage(`Logged ticket ${json.ticket.ticketCode}.`);
+      setCreateOpen(false);
+      const okMsg = `Logged ticket ${json?.ticket?.ticketCode ?? ""}`.trim() + ".";
+      setQueueFeedback({ type: "success", text: okMsg });
+      toast({ variant: "success", title: okMsg });
       await load();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Error");
+    } catch (err) {
+      setCreateError(toErrorMessage(err, "Ticket creation failed"));
     } finally {
       setBusy(false);
     }
@@ -131,19 +182,28 @@ export default function MaintenancePage() {
       setTransitionTarget({ ticketId, nextStatus });
       return;
     }
-    setError(null);
-    const res = await fetch(`/api/tickets/${ticketId}/transition`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nextStatus, comment }),
-    });
-    const json = await res.json();
-    if (!res.ok) {
-      setError(json.error?.message ?? "Transition denied");
-      return;
+    setQueueFeedback(null);
+    try {
+      const res = await fetch(`/api/tickets/${ticketId}/transition`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nextStatus, comment }),
+      });
+      const json = await readJsonSafe(res);
+      if (!res.ok) {
+        const msg = formatApiErrorMessage(json, "Transition denied");
+        setQueueFeedback({ type: "error", text: msg });
+        throw new Error(msg);
+      }
+      const okMsg = `Ticket updated to ${formatStatusLabel(nextStatus)}.`;
+      setQueueFeedback({ type: "success", text: okMsg });
+      toast({ variant: "success", title: `Ticket updated to ${nextStatus}` });
+      await load();
+    } catch (err) {
+      const msg = toErrorMessage(err, "Transition failed");
+      setQueueFeedback({ type: "error", text: msg });
+      throw err instanceof Error ? err : new Error(msg);
     }
-    toast({ variant: "success", title: `Ticket updated to ${nextStatus}` });
-    await load();
   }
 
   const emergencyCount = tickets.filter(
@@ -175,6 +235,8 @@ export default function MaintenancePage() {
     return matchesFilter && matchesSearch;
   });
 
+  const ticketsPager = usePagination(filteredTickets, 8);
+
   return (
     <div className="space-y-6">
       <PageHeader
@@ -183,7 +245,13 @@ export default function MaintenancePage() {
         description="Emergency issues are routed immediately with a 2-hour response target. Reopened cases keep their full history."
         actions={
           properties.length > 0 ? (
-            <Button size="sm" onClick={() => setCreateOpen(true)}>
+            <Button
+              size="sm"
+              onClick={() => {
+                setCreateError(null);
+                setCreateOpen(true);
+              }}
+            >
               <PlusUiIcon className="h-3.5 w-3.5" /> Raise Ticket
             </Button>
           ) : undefined
@@ -191,7 +259,6 @@ export default function MaintenancePage() {
       />
 
       {error && <Alert variant="destructive">{error}</Alert>}
-      {message && <Alert variant="success">{message}</Alert>}
 
       {!loading && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -245,14 +312,14 @@ export default function MaintenancePage() {
             </Button>
           ))}
         </div>
-        <div className="relative">
-          <SearchUiIcon className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-2.5" />
+        <div className="relative w-full sm:w-60">
+          <SearchUiIcon className="pointer-events-none h-3.5 w-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search ticket code, title..."
             aria-label="Search maintenance tickets"
-            className="h-8 pl-8 w-56 text-xs"
+            className="h-9 pl-9 text-xs"
           />
         </div>
       </div>
@@ -274,7 +341,13 @@ export default function MaintenancePage() {
           }
           action={
             tickets.length === 0 && properties.length > 0 ? (
-              <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <Button
+                size="sm"
+                onClick={() => {
+                  setCreateError(null);
+                  setCreateOpen(true);
+                }}
+              >
                 <PlusUiIcon className="h-3.5 w-3.5" /> Raise Ticket
               </Button>
             ) : tickets.length > 0 ? (
@@ -293,9 +366,13 @@ export default function MaintenancePage() {
         />
       ) : (
         <div className="space-y-3">
-          {filteredTickets.map((t) => {
-          const tEvents = events.filter((e) => e.ticketId === t.id);
-          return (
+          <ActionFeedback
+            feedback={queueFeedback}
+            onDismiss={() => setQueueFeedback(null)}
+          />
+          {ticketsPager.pagedItems.map((t) => {
+            const tEvents = events.filter((e) => e.ticketId === t.id);
+            return (
             <Card key={t.id}>
               <CardHeader className="pb-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -368,10 +445,28 @@ export default function MaintenancePage() {
             </Card>
           );
         })}
+          <PaginationControls
+            page={ticketsPager.page}
+            totalPages={ticketsPager.totalPages}
+            totalItems={ticketsPager.totalItems}
+            pageSize={ticketsPager.pageSize}
+            onPageChange={ticketsPager.setPage}
+            onPageSizeChange={ticketsPager.setPageSize}
+            pageSizeOptions={[5, 8, 15, 25]}
+            itemLabel="tickets"
+            serverPagination={ticketsMeta}
+            onServerPageChange={(nextBatch) => void load(nextBatch)}
+          />
         </div>
       )}
 
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog
+        open={createOpen}
+        onOpenChange={(open) => {
+          setCreateOpen(open);
+          if (!open) setCreateError(null);
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
@@ -382,12 +477,14 @@ export default function MaintenancePage() {
             </DialogDescription>
           </DialogHeader>
           <form
-            onSubmit={async (e) => {
-              await createTicket(e);
-              setCreateOpen(false);
-            }}
+            onSubmit={createTicket}
             className="grid sm:grid-cols-2 gap-3.5 pt-2"
           >
+            {createError && (
+              <div className="sm:col-span-2">
+                <Alert variant="destructive">{createError}</Alert>
+              </div>
+            )}
             <div className="space-y-1.5 sm:col-span-2">
               <Label htmlFor="mt-prop">Property</Label>
               <Select
@@ -434,6 +531,7 @@ export default function MaintenancePage() {
               <Input
                 id="mt-title"
                 required
+                minLength={2}
                 value={form.title}
                 onChange={(e) => setForm({ ...form, title: e.target.value })}
                 placeholder="Geyser MCB tripping in Room 104"
@@ -444,6 +542,7 @@ export default function MaintenancePage() {
               <Textarea
                 id="mt-desc"
                 required
+                minLength={2}
                 rows={3}
                 value={form.description}
                 onChange={(e) => setForm({ ...form, description: e.target.value })}

@@ -1,8 +1,9 @@
-import { and, eq, isNull, lt } from "drizzle-orm";
+import { and, eq, gte, isNull, lt, lte, ne } from "drizzle-orm";
 import type { AppDatabase } from "@/db";
 import {
   beds,
   housekeepingTasks,
+  invoices,
   ledgerEntries,
   properties,
   reservationHolds,
@@ -13,7 +14,12 @@ import {
 } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
 import { requirePermission, type AuthContext } from "@/lib/auth/session";
-import { getDaysInMonth, getMonthCycleKey, inclusiveDayCount } from "@/lib/date";
+import {
+  DEFAULT_TIMEZONE,
+  getMonthCycleKey,
+  getZonedMonthBounds,
+  inclusiveDayCount,
+} from "@/lib/date";
 import { AppError, ConflictError, NotFoundError } from "@/lib/errors";
 import { prorateAmountPaise } from "@/lib/money";
 import { assertBedQuotaAvailable } from "./organization";
@@ -662,20 +668,46 @@ export async function transferResidentBed(
       .returning();
 
     // 5. Compute mid-month rent differential proration if rent changed
+    const [prop] = await tx
+      .select({ timezone: properties.timezone })
+      .from(properties)
+      .where(eq(properties.id, oldStay.propertyId))
+      .limit(1);
+    const timezone = prop?.timezone ?? DEFAULT_TIMEZONE;
+
     const rentDeltaPaise = nextRentPaise - oldStay.monthlyRentPaise;
     let prorationAdjustmentPaise = 0;
     if (rentDeltaPaise !== 0) {
-      const cycleKey = getMonthCycleKey(input.effectiveDate);
+      const cycleKey = getMonthCycleKey(input.effectiveDate, timezone);
       const [yrStr, moStr] = cycleKey.split("-");
-      const totalDays = getDaysInMonth(Number(yrStr), Number(moStr));
-      const monthEnd = new Date(Date.UTC(Number(yrStr), Number(moStr), 0));
-      const remainingDays = inclusiveDayCount(input.effectiveDate, monthEnd);
+      const { periodEnd: monthEnd, daysInMonth: totalDays } = getZonedMonthBounds(
+        Number(yrStr),
+        Number(moStr),
+        timezone
+      );
+      const remainingDays = inclusiveDayCount(input.effectiveDate, monthEnd, timezone);
       if (remainingDays > 0 && remainingDays < totalDays) {
         const diffAbs = Math.abs(rentDeltaPaise);
         const proratedAbs = prorateAmountPaise(diffAbs, remainingDays, totalDays);
         prorationAdjustmentPaise = rentDeltaPaise > 0 ? proratedAbs : -proratedAbs;
 
-        if (prorationAdjustmentPaise !== 0) {
+        // Only post differential ledger adjustment if an issued invoice already
+        // covers the transfer date; otherwise the upcoming billing cycle bills
+        // each stay strictly for its exact non-overlapping days.
+        const existingPeriodInvoices = await tx
+          .select({ id: invoices.id })
+          .from(invoices)
+          .where(
+            and(
+              eq(invoices.residentId, oldStay.residentId),
+              ne(invoices.status, "VOID"),
+              lte(invoices.periodStart, input.effectiveDate),
+              gte(invoices.periodEnd, input.effectiveDate)
+            )
+          )
+          .limit(1);
+
+        if (prorationAdjustmentPaise !== 0 && existingPeriodInvoices.length > 0) {
           await tx.insert(ledgerEntries).values({
             organizationId: oldStay.organizationId,
             propertyId: targetBed.propertyId,
