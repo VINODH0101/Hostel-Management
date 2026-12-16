@@ -66,9 +66,10 @@ See [BUGFIX-AND-FEATURES-CHECKLIST.md](./BUGFIX-AND-FEATURES-CHECKLIST.md) for t
 ## Phase 8 — Local & CI Verification
 - [x] Realistic multi-property demo seed (`npm run db:seed`) with verified emails and second approver
 - [x] TypeScript (`tsc --noEmit`), ESLint (`eslint`), and `next build` passing with 0 errors/warnings
-- [x] Vitest unit & integration suites passing (`8/8` test files, `40/40` tests)
-- [x] Playwright Chromium E2E test suite (`7` browser journeys in `tests/e2e/smoke.spec.ts` against `next start -p 3005`, verifying production login form, hidden demo UI, security headers, overview capacity, Finance, Resident UPI checkout, Maintenance, Security tab routing, WhatsApp dual-phone invite, and Guardian views; automated in `.github/workflows/ci.yml`)
+- [x] Vitest unit & integration suites passing (`8/8` test files, `43/43` tests)
+- [x] Playwright Chromium E2E test suite (`8` browser journeys in `tests/e2e/smoke.spec.ts` against `next start -p 3005`, verifying production login form, hidden demo UI, security headers, overview capacity, Finance, Resident UPI checkout, Maintenance, Security tab routing, WhatsApp dual-phone invite, signed PDF view/download links, Notice emails, and Guardian views; automated in `.github/workflows/ci.yml`)
 
 ## Phase 9 — Live Deployment
 - [x] Deployment configuration prepared (`vercel.json`, `docker-compose.yml`, `.github/workflows/ci.yml`, `docs/DEPLOYMENT.md`)
-- [ ] Apply latest migration (`0001_*`) to hosted Cloud PostgreSQL, configure production env (`AUTH_SECRET`, `BLOB_READ_WRITE_TOKEN` or `S3_*`, optional `RESEND_API_KEY` / `WHATSAPP_*`), redeploy to Vercel, and run post-deploy smoke checks
+- [x] Applied latest migration (`0001_*`) and cleanly seeded Neon PostgreSQL
+- [ ] Push latest email PDF/link fixes, configure production env (`RESEND_API_KEY`, `EMAIL_FROM`, `NEXT_PUBLIC_APP_URL`, optional `BLOB_READ_WRITE_TOKEN` or `S3_*` / `WHATSAPP_*`), redeploy to Vercel, and run post-deploy smoke checks

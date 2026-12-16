@@ -25,9 +25,9 @@
 - **Multi-Tenant & Role-Aware (`15 Roles`, `5 Property Modes`):** Organization -> Property -> Building -> Floor hierarchy with instant session revocation (`tokenVersion`), property-scoped roles, clinical safeguarding isolation (`sensitive_access_audit_logs`), and 5 modes (`PG`, `PRIVATE_HOSTEL`, `CO_LIVING`, `COLLEGE_HOSTEL`, `SCHOOL_BOARDING`).
 - **Rupee-Accurate Billing & Financial Controls (`49 PostgreSQL Tables`):** Integer-paise arithmetic, `Asia/Kolkata` timezone-safe proration, transfer double-billing guards, property late fees, atomic `INV-YYYYMM-NNNN` / `RCPT-YYYYMM-NNNN` sequences, deposit liability separation, payment reversals, and single-use target- & exact-amount-bound maker-checker approvals.
 - **Multi-Provider UPI & Payment Gateway (`src/lib/payments/gateway.ts`):** `auto`, `razorpay` (live/test Orders API + `X-Razorpay-Signature` webhooks), `upi_direct` (NPCI `upi://pay` QR codes with UTR proof reconciliation), and `sandbox` simulator.
-- **WhatsApp Cloud API + Bulk Queue + Email (`src/lib/notifications`):** Supports **bulk monthly/overdue rent reminders** (with Meta Utility template support, invoice multi-select, auto-skip for `PAID` invoices, and scheduled `/api/cron/rent-reminders`), **organization-wide notice broadcasts** (including phone-only residents), **targeted 1-to-1 resident messaging / onboarding invites** (capturing Mobile + Email together), real-time webhook status & `STOP` opt-out handling, and a 1-click `WhatsAppBulkDesk` queue (`https://wa.me/...` + `IN_APP` fallback).
+- **WhatsApp Cloud API + Bulk Queue + Email (`src/lib/notifications`):** Supports **bulk monthly/overdue rent reminders** (with Meta Utility template support, invoice multi-select, auto-skip for `PAID` invoices, and scheduled `/api/cron/rent-reminders`), **organization-wide notice broadcasts** (including email portal links & phone-only residents), **signed 30-day PDF view (`?view=1`) & download links** on invoices/receipts, **event-driven receipt/ticket/emergency/leave-pass emails**, **targeted 1-to-1 resident messaging / onboarding invites** (Mobile + Email), real-time webhook status & `STOP` opt-out handling, and a 1-click `WhatsAppBulkDesk` queue (`https://wa.me/...` + `IN_APP` fallback).
 - **Private Cloud Object Storage (`src/lib/storage`):** Magic-byte + 5 MB validated uploads (`PNG`, `JPEG`, `WebP`, `PDF`) routed to Vercel Blob REST, AWS S3 / Cloudflare R2 SigV4, PostgreSQL `stored_file_blobs`, or local disk.
-- **Hardened Exports & Verification:** Formula-injection-safe CSV/XLSX (`papaparse`, `exceljs`), PDF invoices/receipts/reports (`pdf-lib`), QR gate passes (`qrcode`), **8** Vitest suites (**40** tests), **7** Playwright E2E journeys, and GitHub Actions CI ([ci.yml](./.github/workflows/ci.yml)).
+- **Hardened Exports & Verification:** Formula-injection-safe CSV/XLSX (`papaparse`, `exceljs`), PDF invoices/receipts/reports (`pdf-lib`), QR gate passes (`qrcode`), **8** Vitest suites (**43** tests), **8** Playwright E2E journeys, and GitHub Actions CI ([ci.yml](./.github/workflows/ci.yml)).
 - **Separated Auth, Password Setup & Perimeter Security:** Unified Sign In / Sign Up portal (`/login`, `/register`), standalone Live Demo hub (`/demo`, hidden/disabled in production unless `ENABLE_DEMO_LOGIN="true"`), email verification (`/verify-email`), single-use 2h password setup/reset (`/reset-password`), staff invite activation (`/invite/[token]`), resumable resident KYC onboarding + password setup (`/onboarding/[token]`), DB-backed rate limits (`429`), 5-attempt lockout, and `next.config.ts` CSP/HSTS headers.
 - **Full-App SQL Pagination & Action-Scoped Feedback:** Uniform `?page=&limit=` server pagination (`<PaginationControls />`) across directory, billing, ledger, ticket, checkout, approval, housekeeping, operations, and platform views, paired with inline/modal `<ActionFeedback />`, `<ReasonDialog />`, and bottom-right `toast` notifications (`readJsonSafe`).
 
@@ -52,7 +52,7 @@ Configured in `src/lib/services/organization.ts` (`PLAN_CATALOG`) with server-si
 - **Framework:** Next.js 16.5.1 (App Router, React 19, TypeScript strict, **66** API Route Handlers, **21** pages)
 - **Styling & UI:** Tailwind CSS v4 + Radix UI primitives (`WCAG 2.2 AA` contrast/focus, `320px–4K` responsive, light/dark theme)
 - **Database & ORM:** PostgreSQL via Drizzle ORM (`node-postgres` in production; `@electric-sql/pglite` embedded PostgreSQL for zero-setup dev/tests)
-- **Messaging & Auth Email:** Meta WhatsApp Cloud API + `IN_APP`/`wa.me` fallback; Resend transactional emails (`src/lib/notifications/email.ts` — verification, staff invites, resident onboarding, password setup/reset & rent due alerts, with dev console fallback)
+- **Messaging & Auth Email:** Meta WhatsApp Cloud API + `IN_APP`/`wa.me` fallback; Resend transactional emails (`src/lib/notifications/email.ts` — verification, staff invites, resident onboarding, password setup/reset, notice broadcasts, rent/invoice & receipt PDF links, ticket/emergency alerts & leave-pass updates, with dev console fallback)
 
 ---
 
@@ -108,14 +108,14 @@ Copy [`.env.example`](./.env.example) to `.env`. Validated at startup by `src/li
 | `WHATSAPP_WEBHOOK_VERIFY_TOKEN` / `WHATSAPP_APP_SECRET` / `WHATSAPP_API_VERSION` / `WHATSAPP_DEFAULT_COUNTRY_CODE` | unset / `v21.0` / `91` | Meta webhook handshake token, `X-Hub-Signature-256` secret, Graph API version & default dial code |
 | `WHATSAPP_RENT_TEMPLATE_NAME` / `WHATSAPP_NOTICE_TEMPLATE_NAME` / `WHATSAPP_TEMPLATE_LANGUAGE` | unset / `en` | Optional Meta-approved `UTILITY` template names for cold outbound rent reminders & notices |
 | `CRON_SECRET` | unset | Optional Bearer / `x-cron-secret` auth for scheduled `/api/cron/rent-reminders` |
-| `RESEND_API_KEY` / `EMAIL_FROM` | unset | Sends email verification, staff invite, resident onboarding, password setup/reset & rent due emails |
+| `RESEND_API_KEY` / `EMAIL_FROM` | unset | Sends verification, invite, onboarding, password reset, notice, signed invoice/receipt PDF & activity emails |
 | `ENABLE_DEMO_LOGIN` | unset (`false` in prod) | Keep unset in production; set `"true"` only for evaluation demos |
 
 ---
 
 ## Verification Commands
 
-Matches [ci.yml](./.github/workflows/ci.yml) (`8` Vitest suites / `40` unit & integration tests against migrated in-memory PGlite DBs + `7` Playwright Chromium E2E journeys against `npm run build` / `next start`):
+Matches [ci.yml](./.github/workflows/ci.yml) (`8` Vitest suites / `43` unit & integration tests against migrated in-memory PGlite DBs + `8` Playwright Chromium E2E journeys against `npm run build` / `next start`):
 
 ```bash
 npm run typecheck

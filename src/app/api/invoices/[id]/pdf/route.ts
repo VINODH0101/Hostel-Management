@@ -10,17 +10,28 @@ import {
   residents,
   stays,
 } from "@/db/schema";
+import { verifyDocumentAccessToken } from "@/lib/auth/document-token";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { ForbiddenError, handleApiError, NotFoundError } from "@/lib/errors";
 import { generateInvoicePdfBuffer } from "@/lib/services/exports";
 
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const ctx = await requireAuth();
     const { id } = await context.params;
+    const url = new URL(request.url);
+    const accessToken = url.searchParams.get("token")?.trim();
+    const isInlineView =
+      url.searchParams.get("view") === "1" ||
+      url.searchParams.get("disposition") === "inline";
+
+    const tokenClaims = accessToken
+      ? await verifyDocumentAccessToken(accessToken, "INVOICE", id)
+      : null;
+    const ctx = tokenClaims ? null : await requireAuth();
+
     const [inv] = await db
       .select()
       .from(invoices)
@@ -34,12 +45,16 @@ export async function GET(
       .where(eq(residents.id, inv.residentId))
       .limit(1);
 
-    if (ctx.activeRole === "RESIDENT") {
-      if (resident?.userId !== ctx.userId) {
+    if (tokenClaims) {
+      if (inv.organizationId !== tokenClaims.organizationId) {
+        throw new ForbiddenError("Document link does not match this organization");
+      }
+    } else if (ctx!.activeRole === "RESIDENT") {
+      if (resident?.userId !== ctx!.userId) {
         throw new ForbiddenError("Cannot download another resident's invoice");
       }
     } else {
-      requirePermission(ctx, "invoice:read", {
+      requirePermission(ctx!, "invoice:read", {
         organizationId: inv.organizationId,
         propertyId: inv.propertyId,
       });
@@ -83,10 +98,13 @@ export async function GET(
       lines,
     });
 
+    const disposition = isInlineView ? "inline" : "attachment";
     return new NextResponse(new Uint8Array(pdf), {
       headers: {
         "Content-Type": "application/pdf",
-        "Content-Disposition": `attachment; filename="${inv.invoiceNumber}.pdf"`,
+        "Content-Disposition": `${disposition}; filename="${inv.invoiceNumber}.pdf"`,
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   } catch (error) {

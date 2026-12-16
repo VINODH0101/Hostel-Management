@@ -1,4 +1,10 @@
+import fs from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
+import { createDocumentAccessToken } from "../../src/lib/auth/document-token";
+
+if (fs.existsSync(".env") && typeof process.loadEnvFile === "function") {
+  process.loadEnvFile(".env");
+}
 
 async function signInViaForm(
   page: Page,
@@ -173,6 +179,146 @@ test.describe("HostelOps End-to-End Browser Journeys", () => {
       page.getByAltText("Onboarding QR code for Diya Nair")
     ).toBeVisible();
     await expect(page.getByText(/\/onboarding\/ONB-/)).toHaveCount(0);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("Signed PDF view/download links, token security boundaries, and Notice email option work end-to-end", async ({
+    page,
+    browser,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    // 1. Resident Portal exposes View PDF & Download links and serves valid PDFs
+    await signInViaForm(page, "resident@demo.hostelops.in", /\/portal/);
+    await expect(page.getByText(/Welcome, Aarav Sharma/i)).toBeVisible();
+
+    const portalRes = await page.request.get("/api/portal");
+    expect(portalRes.status()).toBe(200);
+    const portalData = (await portalRes.json()) as {
+      invoices: Array<{ id: string; invoiceNumber: string }>;
+      payments: Array<{ id: string; receiptNumber: string; status: string }>;
+      resident: { organizationId: string };
+    };
+    const inv = portalData.invoices[0];
+    const rcpt = portalData.payments.find((p) => p.status === "SUCCEEDED");
+    expect(inv).toBeTruthy();
+    expect(rcpt).toBeTruthy();
+
+    await expect(
+      page.locator(`a[href="/api/invoices/${inv!.id}/pdf?view=1"]`).first()
+    ).toBeVisible();
+    await expect(
+      page.locator(`a[href="/api/invoices/${inv!.id}/pdf"]`).first()
+    ).toBeVisible();
+
+    const [viewRes, dlRes] = await Promise.all([
+      page.request.get(`/api/invoices/${inv!.id}/pdf?view=1`),
+      page.request.get(`/api/invoices/${inv!.id}/pdf`),
+    ]);
+    expect(viewRes.status()).toBe(200);
+    expect(viewRes.headers()["content-type"]).toBe("application/pdf");
+    expect(viewRes.headers()["content-disposition"]).toContain("inline;");
+    expect(viewRes.headers()["cache-control"]).toBe("private, no-store");
+    expect((await viewRes.body()).subarray(0, 5).toString("utf8")).toBe("%PDF-");
+
+    expect(dlRes.status()).toBe(200);
+    expect(dlRes.headers()["content-disposition"]).toContain("attachment;");
+
+    // 2. Unauthenticated browser context tests signed email PDF tokens vs rejections
+    const anonCtx = await browser.newContext();
+    try {
+      const noAuthRes = await anonCtx.request.get(`/api/invoices/${inv!.id}/pdf`);
+      expect(noAuthRes.status()).toBe(401);
+
+      const badTokenRes = await anonCtx.request.get(
+        `/api/invoices/${inv!.id}/pdf?token=tampered.token.value`
+      );
+      expect(badTokenRes.status()).toBe(401);
+
+      const invToken = await createDocumentAccessToken({
+        documentType: "INVOICE",
+        entityId: inv!.id,
+        organizationId: portalData.resident.organizationId,
+      });
+      const rcptToken = await createDocumentAccessToken({
+        documentType: "RECEIPT",
+        entityId: rcpt!.id,
+        organizationId: portalData.resident.organizationId,
+      });
+
+      const signedInvView = await anonCtx.request.get(
+        `/api/invoices/${inv!.id}/pdf?token=${encodeURIComponent(invToken)}&view=1`
+      );
+      expect(signedInvView.status()).toBe(200);
+      expect(signedInvView.headers()["content-disposition"]).toContain("inline;");
+      expect((await signedInvView.body()).subarray(0, 5).toString("utf8")).toBe("%PDF-");
+
+      const signedRcptDl = await anonCtx.request.get(
+        `/api/payments/${rcpt!.id}/receipt?token=${encodeURIComponent(rcptToken)}`
+      );
+      expect(signedRcptDl.status()).toBe(200);
+      expect(signedRcptDl.headers()["content-disposition"]).toContain("attachment;");
+      expect((await signedRcptDl.body()).subarray(0, 5).toString("utf8")).toBe("%PDF-");
+
+      // Cross-type token (receipt token on invoice endpoint) -> 401
+      const crossTypeRes = await anonCtx.request.get(
+        `/api/invoices/${inv!.id}/pdf?token=${encodeURIComponent(rcptToken)}`
+      );
+      expect(crossTypeRes.status()).toBe(401);
+
+      // Wrong organization token -> 403
+      const wrongOrgToken = await createDocumentAccessToken({
+        documentType: "INVOICE",
+        entityId: inv!.id,
+        organizationId: "00000000-0000-0000-0000-000000000099",
+      });
+      const wrongOrgRes = await anonCtx.request.get(
+        `/api/invoices/${inv!.id}/pdf?token=${encodeURIComponent(wrongOrgToken)}`
+      );
+      expect(wrongOrgRes.status()).toBe(403);
+    } finally {
+      await anonCtx.close();
+    }
+
+    // 3. Resident Rohan cannot read Aarav's invoice PDF even when authenticated
+    const rohanCtx = await browser.newContext();
+    try {
+      const rohanPage = await rohanCtx.newPage();
+      await signInViaForm(rohanPage, "rohan@demo.hostelops.in", /\/portal/);
+      const crossResidentPdf = await rohanPage.request.get(
+        `/api/invoices/${inv!.id}/pdf`
+      );
+      expect(crossResidentPdf.status()).toBe(403);
+    } finally {
+      await rohanCtx.close();
+    }
+
+    // 4. Owner can publish notice with Email Portal Link checkbox enabled
+    const ownerCtx = await browser.newContext();
+    try {
+      const ownerPage = await ownerCtx.newPage();
+      await signInViaForm(ownerPage, "owner@demo.hostelops.in", /\/overview/);
+      await ownerPage.getByRole("link", { name: "Notices & Alerts" }).click();
+      await expect(ownerPage).toHaveURL(/\/communications/, { timeout: 15000 });
+      await ownerPage
+        .getByRole("button", { name: /Publish & Broadcast Notice/i })
+        .click();
+      await expect(
+        ownerPage.getByLabel(/Email notice with portal link to registered users/i)
+      ).toBeChecked();
+      await ownerPage.getByLabel("Notice Title").fill("E2E Water Cleaning Notice");
+      await ownerPage
+        .getByLabel("Message Details")
+        .fill("Overhead tank maintenance scheduled tomorrow 10 AM.");
+      await ownerPage.getByRole("button", { name: /Publish & Notify/i }).click();
+      await expect(
+        ownerPage.getByText(/Notice published\./i).first()
+      ).toBeVisible({ timeout: 15000 });
+    } finally {
+      await ownerCtx.close();
+    }
+
     expect(pageErrors).toEqual([]);
   });
 });

@@ -2,9 +2,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { enforceRateLimit, extractClientIp } from "@/lib/auth/rate-limit";
-import { getEnv } from "@/lib/env";
 import { handleApiError } from "@/lib/errors";
 import { sendVerificationEmail } from "@/lib/notifications/email";
+import { resolveAppBaseUrl } from "@/lib/notifications/whatsapp";
 import { registerOrganizationWithOwner } from "@/lib/services/organization";
 
 const registerSchema = z.object({
@@ -30,24 +30,6 @@ const registerSchema = z.object({
     .optional(),
 });
 
-function resolveAppOrigin(request: Request): string {
-  const configured = getEnv().NEXT_PUBLIC_APP_URL;
-  const host = request.headers.get("host") ?? "";
-  const requestOrigin = request.url.startsWith("http")
-    ? new URL(request.url).origin
-    : configured;
-
-  if (
-    configured &&
-    (!configured.includes("localhost") ||
-      host.includes("localhost") ||
-      host.includes("127.0.0.1"))
-  ) {
-    return configured.replace(/\/+$/, "");
-  }
-  return requestOrigin.replace(/\/+$/, "");
-}
-
 export async function POST(request: Request) {
   try {
     const clientIp = extractClientIp(request);
@@ -62,7 +44,7 @@ export async function POST(request: Request) {
     const body = registerSchema.parse(await request.json());
     const result = await registerOrganizationWithOwner(db, body);
 
-    const verificationUrl = `${resolveAppOrigin(request)}/verify-email?token=${encodeURIComponent(
+    const verificationUrl = `${resolveAppBaseUrl(request)}/verify-email?token=${encodeURIComponent(
       result.verificationToken
     )}`;
 

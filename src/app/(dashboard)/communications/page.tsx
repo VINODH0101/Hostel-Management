@@ -81,6 +81,7 @@ export default function CommunicationsPage() {
     targetRole: "ALL",
     isUrgent: false,
     sendWhatsApp: true,
+    sendEmail: true,
   });
   const [reminderOpen, setReminderOpen] = React.useState(false);
   const [reminderForm, setReminderForm] = React.useState({
@@ -222,10 +223,15 @@ export default function CommunicationsPage() {
           body: form.body,
           isUrgent: form.isUrgent,
           sendWhatsApp: form.sendWhatsApp,
+          sendEmail: form.sendEmail,
         }),
       });
       const json = await readJsonSafe<{
         announcement?: {
+          emailStats?: {
+            totalWithEmail?: number;
+            emailSentCount?: number;
+          };
           whatsappStats?: {
             totalTargeted?: number;
             whatsappSentCount?: number;
@@ -247,8 +253,16 @@ export default function CommunicationsPage() {
         setComposeError(formatApiErrorMessage(json, "Could not publish notice"));
         return;
       }
-      setForm({ title: "", body: "", targetRole: "ALL", isUrgent: false, sendWhatsApp: true });
+      setForm({
+        title: "",
+        body: "",
+        targetRole: "ALL",
+        isUrgent: false,
+        sendWhatsApp: true,
+        sendEmail: true,
+      });
       const stats = json?.announcement?.whatsappStats;
+      const emailStats = json?.announcement?.emailStats;
       if (stats?.whatsappReadyLinks) {
         setBulkWaItems(
           stats.whatsappReadyLinks.map((w, idx) => ({
@@ -269,11 +283,14 @@ export default function CommunicationsPage() {
           ? ` Sent directly on WhatsApp to ${stats.whatsappSentCount} recipient(s).`
           : ` Bulk WhatsApp queue ready for ${stats.whatsappReadyLinks?.length ?? stats.fallbackInAppCount ?? 0} recipient(s).`
         : "";
-      setCommsFeedback({ type: "success", text: `Notice published.${statsMsg}` });
+      const emailMsg = emailStats?.emailSentCount
+        ? ` Notice email links sent to ${emailStats.emailSentCount} user(s).`
+        : "";
+      setCommsFeedback({ type: "success", text: `Notice published.${statsMsg}${emailMsg}` });
       toast({
         variant: "success",
         title: "Notice published",
-        description: statsMsg || "Residents and staff can view this notice immediately.",
+        description: `${statsMsg}${emailMsg}`.trim() || "Residents and staff can view this notice immediately.",
       });
       setComposeOpen(false);
       await load();
@@ -782,6 +799,15 @@ export default function CommunicationsPage() {
                 className="rounded border-input accent-emerald-600"
               />
               Send via WhatsApp to valid registered mobile numbers
+            </label>
+            <label className="flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
+              <input
+                type="checkbox"
+                checked={form.sendEmail}
+                onChange={(e) => setForm({ ...form, sendEmail: e.target.checked })}
+                className="rounded border-input accent-indigo-600"
+              />
+              Email notice with portal link to registered users
             </label>
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="outline" onClick={() => setComposeOpen(false)}>

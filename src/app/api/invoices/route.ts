@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { and, count, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { invoices, properties, residents } from "@/db/schema";
+import { invoices, properties, residents, users } from "@/db/schema";
+import { buildSignedDocumentUrls } from "@/lib/auth/document-token";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { formatDateIN } from "@/lib/date";
 import { getEnv } from "@/lib/env";
@@ -137,6 +138,8 @@ export async function POST(request: Request) {
     if (shouldSendEmails && result.createdInvoiceIds.length > 0) {
       const invRows = await db
         .select({
+          invoiceId: invoices.id,
+          organizationId: invoices.organizationId,
           invoiceNumber: invoices.invoiceNumber,
           cycleKey: invoices.cycleKey,
           totalPaise: invoices.totalPaise,
@@ -144,27 +147,36 @@ export async function POST(request: Request) {
           dueDate: invoices.dueDate,
           residentName: residents.fullName,
           residentUserId: residents.userId,
-          email: residents.email,
+          residentEmail: residents.email,
+          userEmail: users.email,
           onboardingToken: residents.onboardingToken,
           onboardingStatus: residents.onboardingStatus,
           propertyName: properties.name,
         })
         .from(invoices)
         .innerJoin(residents, eq(invoices.residentId, residents.id))
+        .leftJoin(users, eq(residents.userId, users.id))
         .innerJoin(properties, eq(invoices.propertyId, properties.id))
         .where(inArray(invoices.id, result.createdInvoiceIds));
 
       const cleanBase = baseUrl.replace(/\/$/, "");
       await runInBatches(invRows, 5, async (row) => {
+        const recipientEmail = row.residentEmail ?? row.userEmail;
         const duePaise = Math.max(0, row.totalPaise - row.paidPaise);
-        if (!row.email || duePaise <= 0) return;
+        if (!recipientEmail || duePaise <= 0) return;
         const actionUrl = row.residentUserId
           ? `${cleanBase}/portal`
           : row.onboardingToken && row.onboardingStatus !== "VERIFIED"
             ? `${cleanBase}/onboarding/${row.onboardingToken}`
             : `${cleanBase}/portal`;
+        const pdfUrls = await buildSignedDocumentUrls(
+          cleanBase,
+          "INVOICE",
+          row.invoiceId,
+          row.organizationId
+        );
         const emailRes = await sendRentDueEmail({
-          to: row.email,
+          to: recipientEmail,
           fullName: row.residentName,
           propertyName: row.propertyName,
           invoiceNumber: row.invoiceNumber,
@@ -172,6 +184,9 @@ export async function POST(request: Request) {
           dueAmountFormatted: formatINR(duePaise),
           dueDateFormatted: formatDateIN(row.dueDate),
           actionUrl,
+          viewPdfUrl: pdfUrls.viewUrl,
+          downloadPdfUrl: pdfUrls.downloadUrl,
+          isNewInvoice: true,
           isOverdue: false,
         }).catch(() => ({ sent: false }));
         if (emailRes.sent) emailSentCount++;

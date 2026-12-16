@@ -18,10 +18,10 @@ Related documentation:
 - **Data:** PostgreSQL + Drizzle ORM (**49** tables across `src/db/schema`); `@electric-sql/pglite` embedded fallback for local/test.
 - **Storage:** Native storage adapter (`src/lib/storage`) supporting Vercel Blob REST, AWS S3 / Cloudflare R2 SigV4, PostgreSQL `stored_file_blobs` serverless fallback, and local filesystem.
 - **Payments & UPI:** Configurable adapter (`src/lib/payments/gateway.ts`) supporting `razorpay` (live/test Orders API + `X-Razorpay-Signature` webhooks), `upi_direct` (NPCI `upi://pay` QR intents with `MERCHANT_UPI_VPA`), and `sandbox` (HMAC webhook simulator).
-- **Notifications:** Meta WhatsApp Cloud API dispatcher (`src/lib/notifications/whatsapp.ts` & `whatsapp-links.ts`) with automatic `IN_APP` (`FALLBACK_IN_APP` + `wa.me`) fallback, plus optional Resend transactional emails (`src/lib/notifications/email.ts` — verification, staff invites, resident onboarding, password setup/reset, and rent due alerts).
+- **Notifications:** Meta WhatsApp Cloud API dispatcher (`src/lib/notifications/whatsapp.ts` & `whatsapp-links.ts`) with automatic `IN_APP` (`FALLBACK_IN_APP` + `wa.me`) fallback, plus Resend transactional emails (`src/lib/notifications/email.ts` — verification, staff invites, resident onboarding, password setup/reset, notice broadcasts, signed PDF invoice/receipt view & download links, and ticket/emergency/leave-pass updates).
 - **Validation:** Zod schemas (inline in route handlers; environment validated in `src/lib/env.ts`; upload magic bytes validated in `src/lib/storage/validation.ts`).
 - **Documents & exports:** `pdf-lib` (invoices, receipts, reports), `exceljs` (`.xlsx`), `papaparse` (RFC-4180 CSV with formula-injection escaping), `qrcode` (QR gate passes & reception onboarding QR).
-- **Testing & CI:** Vitest (`pool: "threads"`, **8** suites / **40** tests), Playwright (**7** Chromium E2E journeys against `next start`), and GitHub Actions (`.github/workflows/ci.yml`).
+- **Testing & CI:** Vitest (`pool: "threads"`, **8** suites / **43** tests), Playwright (**8** Chromium E2E journeys against `next start`), and GitHub Actions (`.github/workflows/ci.yml`).
 
 ## 2. Directory Structure
 ```text
@@ -70,7 +70,7 @@ src/
     migrate.ts               # Programmatic migration runner
     seed.ts                  # Deterministic multi-property demo seed (verified users + 2nd approver)
   lib/
-    auth/                    # session.ts, password-reset.ts, server-helpers.ts (parallel queries), rate-limit.ts
+    auth/                    # session.ts, password-reset.ts, document-token.ts, server-helpers.ts (parallel queries), rate-limit.ts
     rbac/                    # 15-role permission matrix, getDefaultHomeRoute, scope & clinical guards
     storage/                 # index.ts (Vercel Blob/S3/DB/local) & validation.ts (magic bytes + 5MB limit)
     payments/                # gateway.ts (auto/razorpay/upi_direct/sandbox NPCI UPI & HMAC verification)
@@ -85,8 +85,8 @@ src/
     errors.ts                # Typed AppError hierarchy + Retry-After on 429
     utils.ts                 # cn(), status-label formatting, key redaction
 tests/
-  *.test.ts                  # 8 suites (40 tests): money/date, RBAC/tenancy, beds, finance, workflows, billing-storage, security-whatsapp, upi-gateway
-  e2e/smoke.spec.ts          # Playwright browser journeys (7 tests) against next start
+  *.test.ts                  # 8 suites (43 tests): money/date, RBAC/tenancy, beds, finance, workflows, billing-storage, security-whatsapp, upi-gateway
+  e2e/smoke.spec.ts          # Playwright browser journeys (8 tests) against next start
   helpers/test-db.ts         # In-memory PGlite + migrations + AuthContext factory
 drizzle/                     # Generated SQL migrations (0000_... + 0001_vengeful_lady_vermin.sql)
 .github/workflows/ci.yml     # CI pipeline: typecheck, lint, vitest, next build, migrate, seed, playwright
@@ -117,7 +117,7 @@ Drizzle schema spans **49 tables** across four modules:
 
 ## 6. Storage, Notifications & Domain Services
 - **Storage (`src/lib/storage`):** magic-byte sniffing (`validateUploadContent`: PNG, JPEG, WebP, PDF, max 5 MB) + backend routing (`vercel-blob` -> `s3` -> `local` / `database` fallback in read-only runtimes).
-- **Notifications (`src/lib/notifications`):** Meta WhatsApp Cloud API delivery (`sendWhatsAppWithFallback`, `dispatchResidentOnboardingWhatsApp`, `dispatchDirectResidentWhatsApp`, `notifyGeneratedInvoicesWhatsApp`, `notifyPaymentReceiptWhatsApp`, `notifyTicketUpdateWhatsApp`, `notifyLeavePassDecisionWhatsApp`) with automatic `IN_APP` fallback (`FALLBACK_IN_APP` + `wa.me` links) and Resend transactional emails (`sendVerificationEmail`, `sendResidentOnboardingEmail`, `sendStaffInviteEmail`, `sendPasswordSetupEmail`, `sendRentDueEmail`). See [WHATSAPP-MESSAGING.md](./WHATSAPP-MESSAGING.md).
+- **Notifications (`src/lib/notifications`):** Meta WhatsApp Cloud API delivery (`sendWhatsAppWithFallback`, `dispatchResidentOnboardingWhatsApp`, `dispatchDirectResidentWhatsApp`, `notifyGeneratedInvoicesWhatsApp`, `notifyPaymentReceiptWhatsApp`, `notifyTicketUpdateWhatsApp`, `notifyLeavePassDecisionWhatsApp`) with automatic `IN_APP` fallback (`FALLBACK_IN_APP` + `wa.me` links), forwarded-host aware `resolveAppBaseUrl()`, and Resend transactional emails (`sendVerificationEmail`, `sendResidentOnboardingEmail`, `sendStaffInviteEmail`, `sendPasswordSetupEmail`, `sendRentDueEmail`, `sendPaymentReceiptEmail`, `sendNoticeNotificationEmail`, `sendActivityNotificationEmail`) carrying signed 30-day PDF view/download links (`src/lib/auth/document-token.ts`) and portal action links. See [WHATSAPP-MESSAGING.md](./WHATSAPP-MESSAGING.md).
 - **UPI & Payment Gateway (`src/lib/payments/gateway.ts`):** Supports live Razorpay Orders API (`X-Razorpay-Signature` verification on `payment.captured`, `payment.failed`, `refund.processed`), direct NPCI `upi://pay?...` merchant QR checkout (`upi_direct`), and sandbox webhook simulation (`sandbox` only) feeding shared ledger settlement in `src/lib/services/finance.ts`.
 - **Sequences (`src/lib/services/sequences.ts`):** transaction-locked organization-level `INV-YYYYMM-NNNN` & `RCPT-YYYYMM-NNNN` generators.
 - **Exports (`src/lib/services/exports.ts`):** RFC-4180 CSV & Excel generation with `escapeCsvCell` formula-injection protection + PDF generation via `pdf-lib`.

@@ -148,11 +148,15 @@ Related docs: [Product Guide](./PRODUCT-GUIDE.md) · [WhatsApp Messaging](./WHAT
   - Upgraded `/residents` Quick Invite & `/onboarding/[token]` to capture Mobile + Email together and dispatch `sendResidentOnboardingEmail` alongside WhatsApp invites without blocking walk-in opt-outs.
   - Upgraded `POST /api/webhooks/whatsapp` with optional `X-Hub-Signature-256` verification, live `notificationOutbox` delivery status sync, and automatic `STOP`/`START` opt-out toggling on `residents.whatsappOptIn`, plus `CRON_SECRET`-authenticated `/api/cron/rent-reminders`.
   - Hid raw `/invite/...` token strings from `/staff` page banners and converted remaining `res.json()` client handlers across all pages to `readJsonSafe` + `formatApiErrorMessage`.
+- [x] **Signed One-Click PDF View/Download Email Links, All-Event Email Notifications & Deployment URL Resolution** (`src/lib/auth/document-token.ts`, `src/lib/notifications/email.ts`, `src/lib/notifications/whatsapp.ts`, `src/lib/services/operations.ts`, `src/app/api/auth/{register,resend-verification}/route.ts`, `src/app/api/invoices/route.ts`, `src/app/api/invoices/[id]/pdf/route.ts`, `src/app/api/payments/[id]/receipt/route.ts`, `src/app/api/communications/route.ts`, `src/app/api/tickets/route.ts`, `src/app/(dashboard)/{portal,finance,communications}/page.tsx`)
+  - Added signed 30-day scoped document tokens (`src/lib/auth/document-token.ts`) binding `docType` (`INVOICE`/`RECEIPT`), `entityId`, and `organizationId` so registered users can **View (`?view=1` inline)** or **Download** invoice & receipt PDFs directly from email or WhatsApp links (`Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`).
+  - Expanded transactional emails (`sendNoticeNotificationEmail`, `sendPaymentReceiptEmail`, `sendActivityNotificationEmail`, enhanced `sendRentDueEmail` with PDF links & `residents.email ?? users.email` fallback) across notices (with `/communications` toggle + role-scoped `/portal`/`/guardian`/`/communications`/`/onboarding/[token]` links), invoices, rent reminders, `SUCCEEDED` payment receipts, ticket updates, emergency alerts, and leave/QR gate pass decisions.
+  - Added `View PDF` / `View` + `Download` links in `/portal` and `/finance`, and fixed `resolveAppBaseUrl` + `resend-verification` / `register` to resolve canonical `NEXT_PUBLIC_APP_URL` or `x-forwarded-host` / `host` headers instead of leaking `http://localhost:3000` in hosted emails.
 
 ---
 
 ## 8. Pending Live Cloud Deployment Tasks
 
-- [ ] Run `drizzle/0001_vengeful_lady_vermin.sql` (`npm run db:migrate`) against the production PostgreSQL (direct non-pooled URL).
-- [ ] Configure `BLOB_READ_WRITE_TOKEN` (or `S3_*`) + strong `AUTH_SECRET` + `GATEWAY_WEBHOOK_SECRET` + optional `RESEND_API_KEY` / `WHATSAPP_*` in Vercel Production env.
-- [ ] Trigger Vercel production redeploy and execute post-deploy smoke checks (KYC upload/download, login/verification, security headers, demo UI hidden).
+- [x] Applied migration `drizzle/0001_vengeful_lady_vermin.sql` and cleanly re-seeded Neon PostgreSQL (`db:migrate` + `TRUNCATE ... CASCADE` + `db:seed`).
+- [ ] Configure Resend DNS records (`RESEND_API_KEY`, `EMAIL_FROM`, `NEXT_PUBLIC_APP_URL`) + optional `BLOB_READ_WRITE_TOKEN` (or `S3_*`) + `WHATSAPP_*` / `ENABLE_DEMO_LOGIN` in Vercel Production env.
+- [ ] Push latest changes & trigger Vercel production redeploy, then verify live email verification, signed PDF email links, and KYC storage checks.

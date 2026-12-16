@@ -58,6 +58,8 @@ Applied to all routes (`/:path*`):
 
 - **Upload Validation (`src/lib/storage/validation.ts`):** Magic-byte inspection (`PNG`, `JPEG`, `WebP`, `PDF`), MIME consistency checks, and a strict **5 MB** file size ceiling (`415` / `413` on invalid/oversized files).
 - **Private Storage Backends (`src/lib/storage/index.ts`):** Supports private Vercel Blob (`BLOB_READ_WRITE_TOKEN`), AWS S3 / Cloudflare R2 SigV4 (`S3_*`), PostgreSQL `stored_file_blobs` fallback (`db:`), and local disk (`UPLOAD_DIR`). Downloads route exclusively through `/api/files/[id]` with RBAC checks, `Cache-Control: private, no-store`, and `X-Content-Type-Options: nosniff`.
+- **Signed One-Click PDF Links (`src/lib/auth/document-token.ts`):** Email/WhatsApp links for Invoice and Receipt PDFs carry an HS256 JWT (`purpose: "document_access"`, 30-day TTL) bound to exact `docType` (`INVOICE`/`RECEIPT`), `entityId`, and `organizationId` — checked on `/api/invoices/[id]/pdf` and `/api/payments/[id]/receipt` with `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`, allowing registered users to view (`?view=1`) or download without opening cross-record or cross-org access.
+- **Email XSS Escaping (`src/lib/notifications/email.ts`):** Dynamic notice titles, bodies, resident names, and URLs are HTML-escaped via `escapeHtml()` before rendering transactional HTML emails.
 - **Token Minimization:**
   - `GET /api/residents`, `GET /api/portal`, and `GET /api/residents/[id]/ledger` strip `onboardingToken`. Tokens are only returned on creation or explicit rotation (`POST /api/residents/[id]/onboarding-link`), which rejects with `409` once KYC is `VERIFIED`.
   - `GET /api/staff` omits raw invitation tokens; `POST /api/staff` returns `invitePath` once on creation.

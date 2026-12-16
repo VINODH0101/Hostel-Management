@@ -15,6 +15,23 @@ function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
+function renderEmailActionLinks(
+  links: Array<{ label: string; url?: string | null; primary?: boolean }>
+): string {
+  const items = links.filter((l): l is { label: string; url: string; primary?: boolean } =>
+    Boolean(l.url)
+  );
+  if (items.length === 0) return "";
+  return `<p style="margin:16px 0;">${items
+    .map((item) => {
+      const style = item.primary
+        ? "display:inline-block;padding:10px 16px;margin:4px 8px 4px 0;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;font-size:14px;"
+        : "display:inline-block;padding:9px 14px;margin:4px 8px 4px 0;border:1px solid #cbd5e1;color:#0f172a;text-decoration:none;border-radius:8px;font-weight:600;font-size:14px;";
+      return `<a href="${escapeHtml(item.url)}" style="${style}">${escapeHtml(item.label)}</a>`;
+    })
+    .join("")}</p>`;
+}
+
 async function postResendEmail(input: {
   to: string;
   subject: string;
@@ -157,6 +174,9 @@ export async function sendRentDueEmail(input: {
   dueDateFormatted: string;
   actionUrl: string;
   isOverdue: boolean;
+  isNewInvoice?: boolean;
+  viewPdfUrl?: string;
+  downloadPdfUrl?: string;
 }): Promise<EmailSendResult> {
   const statusWord = input.isOverdue ? "Overdue" : "Due";
   const safeName = escapeHtml(input.fullName);
@@ -165,13 +185,121 @@ export async function sendRentDueEmail(input: {
   const safeCycle = escapeHtml(input.cycleKey);
   const safeAmt = escapeHtml(input.dueAmountFormatted);
   const safeDue = escapeHtml(input.dueDateFormatted);
-  const safeUrl = escapeHtml(input.actionUrl);
+
+  const subject = input.isNewInvoice
+    ? `Invoice ${input.invoiceNumber} Ready (${input.dueAmountFormatted}) — ${input.propertyName}`
+    : `Rent ${statusWord}: ${input.dueAmountFormatted} for ${input.invoiceNumber} — ${input.propertyName}`;
+
+  const introLine = input.isNewInvoice
+    ? `Your rent invoice <strong>${safeInv}</strong> (${safeCycle}) for <strong>${safeProp}</strong> has been generated with a balance of <strong>${safeAmt}</strong> due on ${safeDue}.`
+    : `Your rent invoice <strong>${safeInv}</strong> (${safeCycle}) for <strong>${safeProp}</strong> has a pending balance of <strong>${safeAmt}</strong> (${statusWord.toLowerCase()} ${safeDue}).`;
+
+  const actionHtml = renderEmailActionLinks([
+    { label: "View Invoice PDF", url: input.viewPdfUrl, primary: Boolean(input.viewPdfUrl) },
+    { label: "Download PDF", url: input.downloadPdfUrl },
+    {
+      label: "Pay Online / Open Portal",
+      url: input.actionUrl,
+      primary: !input.viewPdfUrl,
+    },
+  ]);
+
+  const textParts = [
+    `Hi ${input.fullName}, your rent invoice ${input.invoiceNumber} (${input.cycleKey}) at ${input.propertyName} has a balance of ${input.dueAmountFormatted} (${statusWord.toLowerCase()} ${input.dueDateFormatted}).`,
+    input.viewPdfUrl ? `View PDF: ${input.viewPdfUrl}` : null,
+    input.downloadPdfUrl ? `Download PDF: ${input.downloadPdfUrl}` : null,
+    `Pay online / Portal: ${input.actionUrl}`,
+  ].filter(Boolean);
 
   return postResendEmail({
     to: input.to,
-    subject: `Rent ${statusWord}: ${input.dueAmountFormatted} for ${input.invoiceNumber} — ${input.propertyName}`,
-    html: `<p>Hi ${safeName},</p><p>Your rent invoice <strong>${safeInv}</strong> (${safeCycle}) for <strong>${safeProp}</strong> has a pending balance of <strong>${safeAmt}</strong> (${statusWord.toLowerCase()} ${safeDue}).</p><p><a href="${safeUrl}">Pay Online via UPI &amp; Download Receipt</a></p><p>Please ignore if you have already completed payment.</p>`,
-    text: `Hi ${input.fullName}, your rent invoice ${input.invoiceNumber} (${input.cycleKey}) at ${input.propertyName} has a pending balance of ${input.dueAmountFormatted} (${statusWord.toLowerCase()} ${input.dueDateFormatted}). Pay online here: ${input.actionUrl}`,
-    fallbackLabel: `Rent ${statusWord} email for ${input.to} (${input.invoiceNumber}): ${input.dueAmountFormatted}`,
+    subject,
+    html: `<p>Hi ${safeName},</p><p>${introLine}</p>${actionHtml}<p>Please ignore if you have already completed payment.</p>`,
+    text: textParts.join("\n\n"),
+    fallbackLabel: `Rent ${input.isNewInvoice ? "Invoice" : statusWord} email for ${input.to} (${input.invoiceNumber}): ${input.dueAmountFormatted}`,
+  });
+}
+
+export async function sendPaymentReceiptEmail(input: {
+  to: string;
+  fullName: string;
+  propertyName: string;
+  receiptNumber: string;
+  amountFormatted: string;
+  method: string;
+  viewPdfUrl: string;
+  downloadPdfUrl: string;
+  portalUrl: string;
+}): Promise<EmailSendResult> {
+  const safeName = escapeHtml(input.fullName);
+  const safeProp = escapeHtml(input.propertyName);
+  const safeRcpt = escapeHtml(input.receiptNumber);
+  const safeAmt = escapeHtml(input.amountFormatted);
+  const safeMethod = escapeHtml(input.method);
+
+  const actionHtml = renderEmailActionLinks([
+    { label: "View Receipt PDF", url: input.viewPdfUrl, primary: true },
+    { label: "Download Receipt PDF", url: input.downloadPdfUrl },
+    { label: "Open Portal", url: input.portalUrl },
+  ]);
+
+  return postResendEmail({
+    to: input.to,
+    subject: `Payment Receipt ${input.receiptNumber} (${input.amountFormatted}) — ${input.propertyName}`,
+    html: `<p>Hi ${safeName},</p><p>Thank you! Your payment of <strong>${safeAmt}</strong> via <strong>${safeMethod}</strong> for <strong>${safeProp}</strong> is confirmed (Receipt <strong>${safeRcpt}</strong>).</p>${actionHtml}`,
+    text: `Hi ${input.fullName}, thank you! Payment of ${input.amountFormatted} via ${input.method} for ${input.propertyName} is confirmed (Receipt ${input.receiptNumber}).\n\nView PDF: ${input.viewPdfUrl}\nDownload PDF: ${input.downloadPdfUrl}\nOpen Portal: ${input.portalUrl}`,
+    fallbackLabel: `Payment receipt email for ${input.to} (${input.receiptNumber}): ${input.amountFormatted}`,
+  });
+}
+
+export async function sendNoticeNotificationEmail(input: {
+  to: string;
+  fullName: string;
+  propertyName: string;
+  title: string;
+  body: string;
+  isUrgent: boolean;
+  viewUrl: string;
+}): Promise<EmailSendResult> {
+  const safeName = escapeHtml(input.fullName);
+  const safeProp = escapeHtml(input.propertyName);
+  const safeTitle = escapeHtml(input.title);
+  const safeBody = escapeHtml(input.body).replace(/\r?\n/g, "<br />");
+  const prefix = input.isUrgent ? "[URGENT Notice]" : "Notice";
+
+  const actionHtml = renderEmailActionLinks([
+    { label: "View Notice in Portal", url: input.viewUrl, primary: true },
+  ]);
+
+  return postResendEmail({
+    to: input.to,
+    subject: `${prefix}: ${input.title} — ${input.propertyName}`,
+    html: `<p>Hi ${safeName},</p><p>A new ${input.isUrgent ? "<strong>URGENT</strong> " : ""}notice was published for <strong>${safeProp}</strong>:</p><p><strong>${safeTitle}</strong><br />${safeBody}</p>${actionHtml}`,
+    text: `Hi ${input.fullName},\n\n${prefix} (${input.propertyName}): ${input.title}\n\n${input.body}\n\nView Notice in Portal: ${input.viewUrl}`,
+    fallbackLabel: `${prefix} email for ${input.to}: ${input.title}`,
+  });
+}
+
+export async function sendActivityNotificationEmail(input: {
+  to: string;
+  fullName: string;
+  subject: string;
+  message: string;
+  actionLabel: string;
+  actionUrl: string;
+}): Promise<EmailSendResult> {
+  const safeName = escapeHtml(input.fullName);
+  const safeMsg = escapeHtml(input.message).replace(/\r?\n/g, "<br />");
+
+  const actionHtml = renderEmailActionLinks([
+    { label: input.actionLabel, url: input.actionUrl, primary: true },
+  ]);
+
+  return postResendEmail({
+    to: input.to,
+    subject: input.subject,
+    html: `<p>Hi ${safeName},</p><p>${safeMsg}</p>${actionHtml}`,
+    text: `Hi ${input.fullName},\n\n${input.message}\n\n${input.actionLabel}: ${input.actionUrl}`,
+    fallbackLabel: `Activity notification email for ${input.to}: ${input.subject}`,
   });
 }

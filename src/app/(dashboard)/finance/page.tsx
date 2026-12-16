@@ -1195,12 +1195,22 @@ export default function FinancePage() {
                         <TableCell className="tabular-nums">{formatINR(inv.totalPaise)}</TableCell>
                         <TableCell className="tabular-nums">{formatINR(inv.paidPaise)}</TableCell>
                         <TableCell>
-                          <a
-                            href={`/api/invoices/${inv.id}/pdf`}
-                            className="text-xs text-primary underline"
-                          >
-                            PDF
-                          </a>
+                          <div className="flex items-center gap-2.5">
+                            <a
+                              href={`/api/invoices/${inv.id}/pdf?view=1`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-xs text-primary underline"
+                            >
+                              View
+                            </a>
+                            <a
+                              href={`/api/invoices/${inv.id}/pdf`}
+                              className="text-xs text-primary underline"
+                            >
+                              Download
+                            </a>
+                          </div>
                         </TableCell>
                       </TableRow>
                       );
@@ -1362,10 +1372,18 @@ export default function FinancePage() {
                             </Button>
                           )}
                           <a
+                            href={`/api/payments/${p.id}/receipt?view=1`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-xs text-primary underline self-center"
+                          >
+                            View
+                          </a>
+                          <a
                             href={`/api/payments/${p.id}/receipt`}
                             className="text-xs text-primary underline self-center"
                           >
-                            Receipt PDF
+                            Download
                           </a>
                         </TableCell>
                       </TableRow>

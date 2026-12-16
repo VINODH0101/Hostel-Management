@@ -2,9 +2,9 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { enforceRateLimit, extractClientIp } from "@/lib/auth/rate-limit";
-import { getEnv } from "@/lib/env";
 import { handleApiError } from "@/lib/errors";
 import { sendVerificationEmail } from "@/lib/notifications/email";
+import { resolveAppBaseUrl } from "@/lib/notifications/whatsapp";
 import { issueEmailVerificationToken } from "@/lib/services/organization";
 
 const resendSchema = z.object({
@@ -37,8 +37,7 @@ export async function POST(request: Request) {
     let devVerificationUrl: string | undefined;
 
     if (issued) {
-      const origin = getEnv().NEXT_PUBLIC_APP_URL.replace(/\/+$/, "");
-      const verificationUrl = `${origin}/verify-email?token=${encodeURIComponent(
+      const verificationUrl = `${resolveAppBaseUrl(request)}/verify-email?token=${encodeURIComponent(
         issued.verificationToken
       )}`;
       await sendVerificationEmail({

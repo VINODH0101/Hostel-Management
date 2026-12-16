@@ -52,7 +52,7 @@ Rate-limited (`429 RATE_LIMITED`) and locked (`429 ACCOUNT_LOCKED`) responses in
 | `GET` | `/api/health` | Public | Runs `SELECT 1` DB readiness check (`200 ok` / `503 error`) |
 | `POST` | `/api/auth/register` | Public (Rate-limited) | Creates organization, subscription, first property, owner account & sends email verification |
 | `GET`, `POST` | `/api/auth/verify-email` | Public (Rate-limited) | Verifies single-use 24h email token (`?token=` or JSON `{ token }`) |
-| `POST` | `/api/auth/resend-verification` | Public (Rate-limited) | Reissues email verification token for unverified accounts |
+| `POST` | `/api/auth/resend-verification` | Public (Rate-limited) | Reissues email verification token for unverified accounts (uses deployment-aware `resolveAppBaseUrl` for link origin) |
 | `POST` | `/api/auth/forgot-password` | Public (Rate-limited) | Emails a single-use 2h signed password setup/reset link (`/reset-password?token=...`) to active staff, owners, residents, or guardians |
 | `GET`, `POST` | `/api/auth/reset-password` | Public Token | `GET`: validates password setup token & account email; `POST`: updates `passwordHash`, marks email verified & invalidates old sessions |
 | `POST` | `/api/auth/login` | Public (Rate-limited) | Authenticates email/password (5-attempt 15-min lockout), returns `{ ok, activeRole }` & sets cookie |
@@ -89,13 +89,13 @@ Rate-limited (`429 RATE_LIMITED`) and locked (`429 ACCOUNT_LOCKED`) responses in
 ### 2.4 Finance, Invoices, Payments, Expenses & Approvals (`/api/invoices/*`, `/api/payments/*`, `/api/expenses`, `/api/approvals`, `/api/reports/finance`)
 | Method | Path | Permission / Scope | Purpose |
 | --- | --- | --- | --- |
-| `GET`, `POST` | `/api/invoices` | `invoice:read` (or self) / `invoice:generate` | List paginated invoices or generate billing cycle (with late fees, WhatsApp billing summary & optional email notices) |
+| `GET`, `POST` | `/api/invoices` | `invoice:read` (or self) / `invoice:generate` | List paginated invoices or generate billing cycle (with late fees, signed WhatsApp/Email PDF view & download links) |
 | `POST` | `/api/invoices/[id]/adjust` | `ledger:adjust` | Credit/debit adjustment note (requires maker-checker approval above threshold) |
-| `GET` | `/api/invoices/[id]/pdf` | `invoice:read` or self `RESIDENT` | Generate downloadable PDF invoice (`pdf-lib`) |
-| `GET`, `POST` | `/api/payments` | `payment:read` (or self) / `payment:record` | List payments + gateway capabilities; `POST`: create `ONLINE_GATEWAY_ORDER` (Razorpay/UPI QR/Sandbox) or record `OFFLINE_OR_PROOF` + WhatsApp receipt |
-| `POST` | `/api/payments/[id]/verify` | `payment:verify` | Approve/reject `PENDING_VERIFICATION` UTR/bank proof + WhatsApp receipt on `APPROVE` |
+| `GET` | `/api/invoices/[id]/pdf` | `invoice:read`, self `RESIDENT`, or signed `?token=` | View (`?view=1` / `?disposition=inline`) or download PDF invoice (`pdf-lib`, 30d scoped JWT token supported) |
+| `GET`, `POST` | `/api/payments` | `payment:read` (or self) / `payment:record` | List payments + gateway capabilities; `POST`: create `ONLINE_GATEWAY_ORDER` (Razorpay/UPI QR/Sandbox) or record `OFFLINE_OR_PROOF` + WhatsApp/Email receipt PDF links |
+| `POST` | `/api/payments/[id]/verify` | `payment:verify` | Approve/reject `PENDING_VERIFICATION` UTR/bank proof + WhatsApp & Email receipt PDF links on `APPROVE` |
 | `POST` | `/api/payments/[id]/reverse` | `payment:reverse` | Reverse a `SUCCEEDED` payment, recalculate invoice status & sync open checkout deposits |
-| `GET` | `/api/payments/[id]/receipt` | `payment:read` or self `RESIDENT` | Generate downloadable PDF receipt (`RCPT-YYYYMM-NNNN`) |
+| `GET` | `/api/payments/[id]/receipt` | `payment:read`, self `RESIDENT`, or signed `?token=` | View (`?view=1` / `?disposition=inline`) or download PDF receipt (`RCPT-YYYYMM-NNNN`, 30d scoped JWT token supported) |
 | `POST` | `/api/payments/sandbox-confirm` | Sandbox mode only (`RESIDENT` owner or `payment:record`) | Sign and replay simulated gateway webhook + trigger WhatsApp receipt |
 | `GET`, `POST` | `/api/expenses` | `finance:report` / `expense:manage` | List paginated operating expenses or record an expense (`202 pendingApproval` with single-use `EXPENSE` maker-checker request above property threshold unless `approvalRequestId` supplied) |
 | `GET`, `POST` | `/api/approvals` | `finance:report` / `finance:approve_maker_checker` | List paginated approval queue or `APPROVED`/`REJECTED` a maker-checker request (`REFUND`, `DISCOUNT`, `EXPENSE`, `THRESHOLD_CHANGE`) |
@@ -114,8 +114,8 @@ Rate-limited (`429 RATE_LIMITED`) and locked (`429 ACCOUNT_LOCKED`) responses in
 ### 2.6 Campus Operations, Maintenance, Portals & Safeguarding (`/api/tickets/*`, `/api/utilities`, `/api/attendance`, `/api/leave-passes/*`, `/api/gate/verify`, `/api/visitors`, `/api/mess`, `/api/health-safeguarding`, `/api/portal`, `/api/guardians`, `/api/overview`)
 | Method | Path | Permission / Scope | Purpose |
 | --- | --- | --- | --- |
-| `GET`, `POST` | `/api/tickets` | `ticket:read_all` / `ticket:read_assigned` / self / `ticket:create` | Paginated tickets & scoped `ticketEvents`; `POST`: create ticket (emergency routing) |
-| `POST` | `/api/tickets/[id]/transition` | `ticket:manage` or `RESIDENT` (`CLOSED`/`REOPENED` on `RESOLVED`) | Transition ticket state & trigger WhatsApp progress notification |
+| `GET`, `POST` | `/api/tickets` | `ticket:read_all` / `ticket:read_assigned` / self / `ticket:create` | Paginated tickets & scoped `ticketEvents`; `POST`: create ticket (`EMERGENCY` routes in-app + email alerts to managers) |
+| `POST` | `/api/tickets/[id]/transition` | `ticket:manage` or `RESIDENT` (`CLOSED`/`REOPENED` on `RESOLVED`) | Transition ticket state & trigger WhatsApp + email portal-link updates (`ASSIGNED`/`IN_PROGRESS`/`RESOLVED`) |
 | `GET`, `POST` | `/api/utilities` | `utility:manage` | List meter readings or record reading + day-weighted split billing |
 | `GET`, `POST` | `/api/attendance` | `attendance:manage` | List roll-call sessions & marks or mark attendance (auto-excludes `APPROVED_LEAVE`) |
 | `GET`, `POST` | `/api/leave-passes` | `leave:apply`, `leave:approve_warden`, `guardian:ward_read`, `gate:verify` | List or apply for leave/QR gate pass |
@@ -131,7 +131,7 @@ Rate-limited (`429 RATE_LIMITED`) and locked (`429 ACCOUNT_LOCKED`) responses in
 ### 2.7 Communications, Webhooks, Cron, Staff & Platform (`/api/communications`, `/api/webhooks/*`, `/api/cron/*`, `/api/staff/*`, `/api/platform`)
 | Method | Path | Permission / Scope | Purpose |
 | --- | --- | --- | --- |
-| `GET`, `POST` | `/api/communications` | Auth / `announcement:manage`, `invoice:generate`, `org:manage`, `resident:write` | `GET`: notices, scoped outbox & WhatsApp status; `POST`: `PUBLISH_ANNOUNCEMENT`, `DISPATCH_BULK_RENT_REMINDERS`, `DISPATCH_OVERDUE_REMINDERS`, `LINK_WHATSAPP`, `SEND_DIRECT_WHATSAPP` |
+| `GET`, `POST` | `/api/communications` | Auth / `announcement:manage`, `invoice:generate`, `org:manage`, `resident:write` | `GET`: notices, scoped outbox & WhatsApp status; `POST`: `PUBLISH_ANNOUNCEMENT` (returns `whatsappStats` & `emailStats`), `DISPATCH_BULK_RENT_REMINDERS`, `DISPATCH_OVERDUE_REMINDERS`, `LINK_WHATSAPP`, `SEND_DIRECT_WHATSAPP` |
 | `POST` | `/api/webhooks/gateway` | Signature-verified (`X-Razorpay-Signature` / `X-Gateway-Signature`) | Reconcile captured/failed/reversed gateway payments + send WhatsApp receipt |
 | `GET`, `POST` | `/api/webhooks/whatsapp` | Meta Webhook (`WHATSAPP_WEBHOOK_VERIFY_TOKEN` / `X-Hub-Signature-256`) | `GET`: verification handshake; `POST`: sync `sent`/`delivered`/`read`/`failed` statuses & process inbound `STOP`/`START` opt-out |
 | `GET`, `POST` | `/api/cron/rent-reminders` | `CRON_SECRET` Bearer / `x-cron-secret` | Automated multi-organization scheduled bulk rent due reminders (`?scope=ALL_UNPAID\|OVERDUE_ONLY&includeEmail=true`) |

@@ -5,10 +5,14 @@ import { db } from "@/db";
 import {
   maintenanceTickets,
   residents,
+  roleAssignments,
   ticketEvents,
+  users,
 } from "@/db/schema";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { AppError, handleApiError } from "@/lib/errors";
+import { sendActivityNotificationEmail } from "@/lib/notifications/email";
+import { resolveAppBaseUrl, runInBatches } from "@/lib/notifications/whatsapp";
 import { buildPaginationMeta, parsePagination } from "@/lib/pagination";
 import { createMaintenanceTicket } from "@/lib/services/operations";
 
@@ -130,6 +134,43 @@ export async function POST(request: Request) {
     const ctx = await requireAuth();
     const body = createTicketSchema.parse(await request.json());
     const ticket = await createMaintenanceTicket(db, ctx, body);
+
+    if (ticket.priority === "EMERGENCY") {
+      const baseUrl = resolveAppBaseUrl(request).replace(/\/$/, "");
+      const managerRows = await db
+        .select({
+          email: users.email,
+          fullName: users.fullName,
+          propertyId: roleAssignments.propertyId,
+        })
+        .from(roleAssignments)
+        .innerJoin(users, eq(roleAssignments.userId, users.id))
+        .where(
+          and(
+            eq(roleAssignments.organizationId, ticket.organizationId),
+            eq(roleAssignments.isActive, true),
+            inArray(roleAssignments.role, ["HOSTEL_OWNER", "HOSTEL_ADMIN", "WARDEN"])
+          )
+        );
+      const uniqueManagers = new Map<string, string>();
+      for (const m of managerRows) {
+        if (m.propertyId && m.propertyId !== ticket.propertyId) continue;
+        if (!uniqueManagers.has(m.email)) {
+          uniqueManagers.set(m.email, m.fullName);
+        }
+      }
+      await runInBatches(Array.from(uniqueManagers.entries()), 5, async ([email, fullName]) => {
+        await sendActivityNotificationEmail({
+          to: email,
+          fullName,
+          subject: `URGENT Maintenance Alert (${ticket.ticketCode}) — ${ticket.title}`,
+          message: `An EMERGENCY maintenance ticket (${ticket.ticketCode}: ${ticket.title}) was raised.\n\nDetails: ${ticket.description}`,
+          actionLabel: "Open Maintenance Queue",
+          actionUrl: `${baseUrl}/maintenance`,
+        }).catch(() => null);
+      });
+    }
+
     return NextResponse.json({ ticket }, { status: 201 });
   } catch (error) {
     return handleApiError(error);

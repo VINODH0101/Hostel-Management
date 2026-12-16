@@ -1,14 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
+import { SignJWT } from "jose";
 import type { AppDatabase } from "@/db";
 import {
   buildings,
   floors,
   notificationOutbox,
   residents,
+  roleAssignments,
   users,
 } from "@/db/schema";
 import nextConfig from "../next.config";
+import {
+  buildSignedDocumentUrls,
+  createDocumentAccessToken,
+  verifyDocumentAccessToken,
+} from "@/lib/auth/document-token";
 import { enforceRateLimit } from "@/lib/auth/rate-limit";
 import {
   createPasswordSetupToken,
@@ -26,10 +33,19 @@ import {
   dispatchDirectResidentWhatsApp,
   dispatchResidentOnboardingWhatsApp,
   notifyGeneratedInvoicesWhatsApp,
+  notifyLeavePassDecisionWhatsApp,
   notifyPaymentReceiptWhatsApp,
+  notifyTicketUpdateWhatsApp,
   processMetaWhatsAppWebhookEvent,
+  resolveAppBaseUrl,
   sendWhatsAppWithFallback,
 } from "@/lib/notifications/whatsapp";
+import {
+  applyForLeavePass,
+  guardianDecideLeavePass,
+  linkGuardianToResident,
+  wardenDecideLeavePass,
+} from "@/lib/services/institutional";
 import { createRoomWithBeds, checkInResident } from "@/lib/services/beds";
 import {
   generateBillingCycleForProperty,
@@ -1155,5 +1171,555 @@ describe("Security, Email Verification, Object Storage & WhatsApp Fallback", () 
       "Please enter guardian contact phone"
     );
     expect(rejected.onboardingStatus).toBe("REJECTED");
+  });
+
+  it("resolves forwarded and canonical deployment origins instead of leaking localhost", () => {
+    const prevAppUrl = process.env.NEXT_PUBLIC_APP_URL;
+    try {
+      delete process.env.NEXT_PUBLIC_APP_URL;
+      const proxiedReq = new Request("http://localhost:3000/api/auth/resend-verification", {
+        headers: {
+          "x-forwarded-host": "hostelops-live.vercel.app",
+          "x-forwarded-proto": "https",
+        },
+      });
+      expect(resolveAppBaseUrl(proxiedReq)).toBe("https://hostelops-live.vercel.app");
+
+      const hostOnlyReq = new Request("http://localhost:3000/api/auth/register", {
+        headers: { host: "portal.myhostel.in" },
+      });
+      expect(resolveAppBaseUrl(hostOnlyReq)).toBe("https://portal.myhostel.in");
+
+      process.env.NEXT_PUBLIC_APP_URL = "https://app.myhostel.in/";
+      expect(resolveAppBaseUrl(proxiedReq)).toBe("https://app.myhostel.in");
+    } finally {
+      if (prevAppUrl === undefined) {
+        delete process.env.NEXT_PUBLIC_APP_URL;
+      } else {
+        process.env.NEXT_PUBLIC_APP_URL = prevAppUrl;
+      }
+    }
+  });
+
+  it("dispatches notice, signed PDF invoice, receipt, and ticket links to registered users via email", async () => {
+    process.env.RESEND_API_KEY = "re_test_key";
+    process.env.EMAIL_FROM = "HostelOps <noreply@mail.hostelops.in>";
+
+    const sentEmails: Array<{ to: string[]; subject: string; html: string; text: string }> = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).includes("api.resend.com/emails") && init?.body) {
+        sentEmails.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ id: `email_${sentEmails.length}` }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+
+    const reg = await registerOrganizationWithOwner(db, {
+      orgName: "Email Links Hostels",
+      contactEmail: "owner@emaillinks.in",
+      contactPhone: "9877790001",
+      ownerName: "Owner",
+      password: "Password@123",
+      propertyName: "Emerald Heights",
+      propertyCode: "EMH1",
+      mode: "PG",
+      city: "Hyderabad",
+      state: "Telangana",
+      addressLine: "Madhapur",
+    });
+    const ownerCtx = makeTestCtx(reg.owner.id, "HOSTEL_OWNER", reg.org.id);
+
+    const [bldg] = await db
+      .select()
+      .from(buildings)
+      .where(eq(buildings.propertyId, reg.property.id));
+    const [floor] = await db
+      .select()
+      .from(floors)
+      .where(eq(floors.propertyId, reg.property.id));
+    const room = await createRoomWithBeds(db, ownerCtx, {
+      propertyId: reg.property.id,
+      buildingId: bldg!.id,
+      floorId: floor!.id,
+      roomNumber: "401",
+      roomTypeName: "Single",
+      capacity: 1,
+      monthlyRentPaise: 900_000,
+      depositPaise: 900_000,
+    });
+    const r = await createOrResumeResidentOnboarding(db, ownerCtx, {
+      propertyId: reg.property.id,
+      fullName: "Meera Krishnan",
+      phone: "9811190002",
+      email: "meera@emaillinks.in",
+      createPortalAccount: true,
+    });
+    await checkInResident(db, ownerCtx, {
+      residentId: r.resident.id,
+      bedId: room.beds[0]!.id,
+      keysIssued: true,
+      rulesAccepted: true,
+      checkInDate: new Date("2026-12-01T00:00:00Z"),
+      backdateAuthorizationReason: "Test cycle",
+      monthlyRentPaise: 900_000,
+      depositPaise: 900_000,
+    });
+
+    // 1. Publishing notice sends portal links to registered users
+    const noticeRes = (await publishAnnouncementAndNotify(db, ownerCtx, {
+      propertyId: reg.property.id,
+      targetRoles: ["ALL"],
+      title: "Elevator Maintenance",
+      body: "Lift A will be serviced between 2 PM and 3 PM.",
+      isUrgent: true,
+      sendWhatsApp: false,
+      sendEmail: true,
+      appBaseUrl: "https://app.hostelops.in",
+    })) as { emailStats?: { totalWithEmail: number; emailSentCount: number } };
+    expect(noticeRes.emailStats?.emailSentCount).toBe(2);
+    const residentNotice = sentEmails.find((e) => e.to[0] === "meera@emaillinks.in");
+    expect(residentNotice?.text).toContain("https://app.hostelops.in/portal");
+    const ownerNotice = sentEmails.find((e) => e.to[0] === "owner@emaillinks.in");
+    expect(ownerNotice?.text).toContain("https://app.hostelops.in/communications");
+
+    // 2. Invoice reminder email contains signed view + download PDF URLs that verify cleanly
+    await generateBillingCycleForProperty(db, ownerCtx, {
+      propertyId: reg.property.id,
+      cycleDate: new Date("2026-12-01T10:00:00Z"),
+    });
+    sentEmails.length = 0;
+    const bulkRes = await dispatchBulkRentDueReminders(db, ownerCtx, {
+      propertyId: reg.property.id,
+      scope: "ALL_UNPAID",
+      includeEmail: true,
+      appBaseUrl: "https://app.hostelops.in",
+      eventDate: new Date("2026-12-05T10:00:00Z"),
+    });
+    expect(bulkRes.emailSentCount).toBe(1);
+    const invEmail = sentEmails[0]!;
+    expect(invEmail.text).toContain("/api/invoices/");
+    expect(invEmail.text).toContain("view=1");
+    const invTokenMatch = invEmail.text.match(/\/api\/invoices\/([^/]+)\/pdf\?token=([^&\s]+)/);
+    expect(invTokenMatch).toBeTruthy();
+    const invClaims = await verifyDocumentAccessToken(
+      decodeURIComponent(invTokenMatch![2]!),
+      "INVOICE",
+      invTokenMatch![1]!
+    );
+    expect(invClaims.organizationId).toBe(reg.org.id);
+
+    // Token scope rejects mismatched entity ID or document type
+    await expect(
+      verifyDocumentAccessToken(
+        decodeURIComponent(invTokenMatch![2]!),
+        "RECEIPT",
+        invTokenMatch![1]!
+      )
+    ).rejects.toThrow(AppError);
+
+    // 3. Payment receipt triggers signed receipt PDF email + WhatsApp link
+    sentEmails.length = 0;
+    const pay = await recordConfirmedPayment(db, ownerCtx, {
+      residentId: r.resident.id,
+      amountPaise: 900_000,
+      method: "UPI",
+      idempotencyKey: "pay-meera-dec",
+    });
+    const rcptNotify = await notifyPaymentReceiptWhatsApp(
+      db,
+      "https://app.hostelops.in",
+      pay.payment.id
+    );
+    expect(rcptNotify.emailSent).toBe(true);
+    const rcptEmail = sentEmails.find((e) => e.to[0] === "meera@emaillinks.in");
+    expect(rcptEmail?.text).toContain(`/api/payments/${pay.payment.id}/receipt?token=`);
+    const rcptUrls = await buildSignedDocumentUrls(
+      "https://app.hostelops.in",
+      "RECEIPT",
+      pay.payment.id,
+      reg.org.id
+    );
+    const rcptToken = new URL(rcptUrls.downloadUrl).searchParams.get("token")!;
+    expect(
+      (await verifyDocumentAccessToken(rcptToken, "RECEIPT", pay.payment.id)).organizationId
+    ).toBe(reg.org.id);
+
+    // Direct standalone token check rejects arbitrary token
+    const badToken = await createDocumentAccessToken({
+      documentType: "INVOICE",
+      entityId: "00000000-0000-0000-0000-000000000001",
+      organizationId: reg.org.id,
+    });
+    await expect(
+      verifyDocumentAccessToken(badToken, "INVOICE", "00000000-0000-0000-0000-000000000002")
+    ).rejects.toThrow(AppError);
+
+    // 4. Ticket update also emails registered user with portal link
+    sentEmails.length = 0;
+    const resCtx = makeTestCtx(r.resident.userId!, "RESIDENT", reg.org.id, reg.property.id);
+    const ticket = await createMaintenanceTicket(db, resCtx, {
+      propertyId: reg.property.id,
+      roomId: room.room.id,
+      category: "ELECTRICAL",
+      priority: "HIGH",
+      title: "Switch spark",
+      description: "Bedroom socket loose",
+    });
+    await transitionMaintenanceTicket(db, ownerCtx, {
+      ticketId: ticket.id,
+      nextStatus: "RESOLVED",
+      comment: "Replaced socket safely",
+    });
+    await notifyTicketUpdateWhatsApp(
+      db,
+      "https://app.hostelops.in",
+      ticket.id,
+      "RESOLVED",
+      "Replaced socket safely"
+    );
+    expect(sentEmails.some((e) => e.to[0] === "meera@emaillinks.in" && e.text.includes("https://app.hostelops.in/portal"))).toBe(true);
+  });
+
+  it("enforces email link security, XSS escaping, deduplication, property isolation, and status gates across all notifications", async () => {
+    process.env.RESEND_API_KEY = "re_test_edge_key";
+    process.env.EMAIL_FROM = "HostelOps <noreply@mail.hostelops.in>";
+
+    const sentEmails: Array<{ to: string[]; subject: string; html: string; text: string }> = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).includes("api.resend.com/emails") && init?.body) {
+        sentEmails.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ id: `edge_${sentEmails.length}` }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+
+    // 1. Expired, empty, malformed, and wrong-entity PDF tokens must reject cleanly
+    await expect(verifyDocumentAccessToken("", "INVOICE", "id-1")).rejects.toThrow(AppError);
+    await expect(verifyDocumentAccessToken("   ", "INVOICE", "id-1")).rejects.toThrow(AppError);
+    await expect(verifyDocumentAccessToken("not.a.jwt", "RECEIPT", "id-1")).rejects.toThrow(AppError);
+
+    const expiredJwt = await new SignJWT({
+      purpose: "document_access",
+      docType: "INVOICE",
+      entityId: "inv-expired",
+      orgId: "org-1",
+    })
+      .setProtectedHeader({ alg: "HS256" })
+      .setIssuedAt()
+      .setExpirationTime("-10s")
+      .sign(new TextEncoder().encode(process.env.AUTH_SECRET || "dev-hostel-ops-secret-change-in-production-32chars"));
+    await expect(verifyDocumentAccessToken(expiredJwt, "INVOICE", "inv-expired")).rejects.toThrow(AppError);
+
+    // 2. Setup two properties, guardian, inactive user, multi-role user & user.email-only resident
+    const reg = await registerOrganizationWithOwner(db, {
+      orgName: "Edge Guard Hostels",
+      contactEmail: "owner@edgeguard.in",
+      contactPhone: "9877788001",
+      ownerName: "Owner",
+      password: "Password@123",
+      propertyName: "Prop Alpha",
+      propertyCode: "ALPH",
+      mode: "SCHOOL_BOARDING",
+      city: "Jaipur",
+      state: "Rajasthan",
+      addressLine: "C-Scheme",
+    });
+    const ownerCtx = makeTestCtx(reg.owner.id, "HOSTEL_OWNER", reg.org.id);
+
+    const propB = await createPropertyWithHierarchy(db, ownerCtx, {
+      name: "Prop Beta",
+      code: "BETA",
+      mode: "PG",
+      city: "Pune",
+      state: "Maharashtra",
+      addressLine: "Baner",
+    });
+
+    // Multi-role owner gets deduplicated, plus inactive user must not be emailed, plus guardian + propB staff
+    await db.insert(roleAssignments).values({
+      userId: reg.owner.id,
+      organizationId: reg.org.id,
+      propertyId: reg.property.id,
+      role: "WARDEN",
+    });
+
+    const [inactiveUser] = await db
+      .insert(users)
+      .values({
+        email: "inactive@edgeguard.in",
+        fullName: "Inactive Staff",
+        passwordHash: "hash",
+        isActive: false,
+      })
+      .returning();
+    await db.insert(roleAssignments).values({
+      userId: inactiveUser!.id,
+      organizationId: reg.org.id,
+      propertyId: reg.property.id,
+      role: "WARDEN",
+    });
+
+    const [propBStaff] = await db
+      .insert(users)
+      .values({
+        email: "staffb@edgeguard.in",
+        fullName: "Beta Staff",
+        passwordHash: "hash",
+        isActive: true,
+      })
+      .returning();
+    await db.insert(roleAssignments).values({
+      userId: propBStaff!.id,
+      organizationId: reg.org.id,
+      propertyId: propB.id,
+      role: "WARDEN",
+    });
+
+    const [guardianUser] = await db
+      .insert(users)
+      .values({
+        email: "guardian@edgeguard.in",
+        fullName: "Guardian Sunita",
+        passwordHash: "hash",
+        isActive: true,
+      })
+      .returning();
+    await db.insert(roleAssignments).values({
+      userId: guardianUser!.id,
+      organizationId: reg.org.id,
+      propertyId: reg.property.id,
+      role: "PARENT_GUARDIAN",
+    });
+
+    const [bldgA] = await db
+      .select()
+      .from(buildings)
+      .where(eq(buildings.propertyId, reg.property.id));
+    const [floorA] = await db
+      .select()
+      .from(floors)
+      .where(eq(floors.propertyId, reg.property.id));
+    const roomA = await createRoomWithBeds(db, ownerCtx, {
+      propertyId: reg.property.id,
+      buildingId: bldgA!.id,
+      floorId: floorA!.id,
+      roomNumber: "A101",
+      roomTypeName: "Double",
+      capacity: 2,
+      monthlyRentPaise: 800_000,
+      depositPaise: 800_000,
+    });
+
+    // Portal resident with email stored ONLY on users.email (residents.email cleared)
+    const rUserOnly = await createOrResumeResidentOnboarding(db, ownerCtx, {
+      propertyId: reg.property.id,
+      fullName: "Nikhil Joshi",
+      phone: "9811188002",
+      email: "nikhil@edgeguard.in",
+      isMinor: true,
+      createPortalAccount: true,
+    });
+    await db
+      .update(residents)
+      .set({ email: null })
+      .where(eq(residents.id, rUserOnly.resident.id));
+
+    // Pending onboarding resident (no userId, email only on residents)
+    const rNoUser = await createOrResumeResidentOnboarding(db, ownerCtx, {
+      propertyId: reg.property.id,
+      fullName: "Tanvi Verma",
+      phone: "9811188003",
+      email: "tanvi@edgeguard.in",
+      createPortalAccount: false,
+    });
+
+    await checkInResident(db, ownerCtx, {
+      residentId: rUserOnly.resident.id,
+      bedId: roomA.beds[0]!.id,
+      keysIssued: true,
+      rulesAccepted: true,
+      checkInDate: new Date("2026-12-01T00:00:00Z"),
+      backdateAuthorizationReason: "Edge test",
+    });
+
+    // 3. sendEmail: false sends zero emails
+    sentEmails.length = 0;
+    const silentAnn = (await publishAnnouncementAndNotify(db, ownerCtx, {
+      propertyId: reg.property.id,
+      targetRoles: ["ALL"],
+      title: "Silent notice",
+      body: "In-app only update",
+      sendWhatsApp: false,
+      sendEmail: false,
+      appBaseUrl: "https://app.hostelops.in",
+    })) as { emailStats?: unknown };
+    expect(silentAnn.emailStats).toBeUndefined();
+    expect(sentEmails.length).toBe(0);
+
+    // 4. Notice XSS escaping, role routing, dedup, inactive & property B exclusion
+    await publishAnnouncementAndNotify(db, ownerCtx, {
+      propertyId: reg.property.id,
+      targetRoles: ["ALL"],
+      title: "<script>alert(1)</script>",
+      body: "Water check at <b>5 PM</b>",
+      isUrgent: true,
+      sendWhatsApp: false,
+      sendEmail: true,
+      appBaseUrl: "https://app.hostelops.in",
+    });
+
+    const recipients = sentEmails.map((e) => e.to[0]).sort();
+    expect(recipients).toEqual([
+      "guardian@edgeguard.in",
+      "nikhil@edgeguard.in",
+      "owner@edgeguard.in",
+      "tanvi@edgeguard.in",
+    ]);
+    expect(recipients).not.toContain("inactive@edgeguard.in");
+    expect(recipients).not.toContain("staffb@edgeguard.in");
+
+    const ownerMail = sentEmails.find((e) => e.to[0] === "owner@edgeguard.in")!;
+    expect(ownerMail.html).not.toContain("<script>");
+    expect(ownerMail.html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(ownerMail.text).toContain("https://app.hostelops.in/communications");
+    expect(sentEmails.find((e) => e.to[0] === "guardian@edgeguard.in")!.text).toContain(
+      "https://app.hostelops.in/guardian"
+    );
+    expect(sentEmails.find((e) => e.to[0] === "nikhil@edgeguard.in")!.text).toContain(
+      "https://app.hostelops.in/portal"
+    );
+    expect(sentEmails.find((e) => e.to[0] === "tanvi@edgeguard.in")!.text).toContain(
+      `/onboarding/${rNoUser.resident.onboardingToken}`
+    );
+
+    // 5. user.email fallback on invoice reminder + daily deduplication
+    await generateBillingCycleForProperty(db, ownerCtx, {
+      propertyId: reg.property.id,
+      cycleDate: new Date("2026-12-01T00:00:00Z"),
+    });
+    sentEmails.length = 0;
+    const firstBulk = await dispatchBulkRentDueReminders(db, ownerCtx, {
+      propertyId: reg.property.id,
+      scope: "ALL_UNPAID",
+      includeEmail: true,
+      appBaseUrl: "https://app.hostelops.in",
+      eventDate: new Date("2026-12-05T10:00:00Z"),
+    });
+    expect(firstBulk.emailSentCount).toBe(1);
+    expect(sentEmails[0]!.to[0]).toBe("nikhil@edgeguard.in");
+    expect(sentEmails[0]!.text).toContain("Download PDF:");
+
+    const secondBulk = await dispatchBulkRentDueReminders(db, ownerCtx, {
+      propertyId: reg.property.id,
+      scope: "ALL_UNPAID",
+      includeEmail: true,
+      appBaseUrl: "https://app.hostelops.in",
+      eventDate: new Date("2026-12-05T10:00:00Z"),
+    });
+    expect(secondBulk.deduplicatedCount).toBe(1);
+    expect(secondBulk.emailSentCount).toBe(0);
+
+    // 6. Pending payment does not fire receipt email
+    sentEmails.length = 0;
+    const pendingPay = await recordConfirmedPayment(db, ownerCtx, {
+      residentId: rUserOnly.resident.id,
+      amountPaise: 100_000,
+      method: "UPI",
+      idempotencyKey: "pending-utr-edge",
+      utrReference: "UTR-EDGE-PENDING",
+      asProofPending: true,
+    });
+    const skippedRcpt = await notifyPaymentReceiptWhatsApp(
+      db,
+      "https://app.hostelops.in",
+      pendingPay.payment.id
+    );
+    expect(skippedRcpt.deliveredVia).toBe("SKIPPED");
+    expect(skippedRcpt.emailSent).toBe(false);
+    expect(sentEmails.length).toBe(0);
+
+    // 7. Ticket & Leave pass status gates
+    const resCtx = makeTestCtx(
+      rUserOnly.resident.userId!,
+      "RESIDENT",
+      reg.org.id,
+      reg.property.id
+    );
+    const tkt = await createMaintenanceTicket(db, resCtx, {
+      propertyId: reg.property.id,
+      roomId: roomA.room.id,
+      category: "PLUMBING",
+      priority: "MEDIUM",
+      title: "Tap drip",
+      description: "Bathroom sink tap dripping",
+    });
+    sentEmails.length = 0;
+    await notifyTicketUpdateWhatsApp(
+      db,
+      "https://app.hostelops.in",
+      tkt.id,
+      "CLOSED",
+      "Ignored status"
+    );
+    expect(sentEmails.length).toBe(0);
+
+    await linkGuardianToResident(db, ownerCtx, {
+      residentId: rUserOnly.resident.id,
+      guardianUserId: guardianUser!.id,
+      relationship: "PARENT",
+      isVerified: true,
+    });
+    const leavePass = await applyForLeavePass(db, resCtx, {
+      residentId: rUserOnly.resident.id,
+      destination: "Home",
+      reason: "Family dinner",
+      plannedExitAt: new Date(Date.now() + 60_000),
+      expectedReturnAt: new Date(Date.now() + 24 * 3600_000),
+    });
+    await notifyLeavePassDecisionWhatsApp(
+      db,
+      "https://app.hostelops.in",
+      leavePass.id
+    );
+    expect(sentEmails.length).toBe(0); // Still PENDING_GUARDIAN
+
+    const [wardenUser] = await db
+      .insert(users)
+      .values({
+        email: "warden.alpha@edgeguard.in",
+        fullName: "Alpha Warden",
+        passwordHash: "hash",
+        isActive: true,
+      })
+      .returning();
+    await db.insert(roleAssignments).values({
+      userId: wardenUser!.id,
+      organizationId: reg.org.id,
+      propertyId: reg.property.id,
+      role: "WARDEN",
+    });
+    const gCtx = makeTestCtx(guardianUser!.id, "PARENT_GUARDIAN", reg.org.id);
+    const wCtx = makeTestCtx(wardenUser!.id, "WARDEN", reg.org.id, reg.property.id);
+    await guardianDecideLeavePass(db, gCtx, leavePass.id, "APPROVE");
+    await wardenDecideLeavePass(db, wCtx, leavePass.id, "APPROVE");
+    await notifyLeavePassDecisionWhatsApp(
+      db,
+      "https://app.hostelops.in",
+      leavePass.id
+    );
+    expect(
+      sentEmails.some(
+        (e) =>
+          e.to[0] === "nikhil@edgeguard.in" &&
+          e.text.includes("Open Gate Pass & QR") &&
+          e.text.includes("https://app.hostelops.in/portal")
+      )
+    ).toBe(true);
   });
 });

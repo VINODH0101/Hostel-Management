@@ -2,17 +2,28 @@ import { NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { organizations, payments, properties, residents } from "@/db/schema";
+import { verifyDocumentAccessToken } from "@/lib/auth/document-token";
 import { requireAuth, requirePermission } from "@/lib/auth/session";
 import { ForbiddenError, handleApiError, NotFoundError } from "@/lib/errors";
 import { generateReceiptPdfBuffer } from "@/lib/services/exports";
 
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const ctx = await requireAuth();
     const { id } = await context.params;
+    const url = new URL(request.url);
+    const accessToken = url.searchParams.get("token")?.trim();
+    const isInlineView =
+      url.searchParams.get("view") === "1" ||
+      url.searchParams.get("disposition") === "inline";
+
+    const tokenClaims = accessToken
+      ? await verifyDocumentAccessToken(accessToken, "RECEIPT", id)
+      : null;
+    const ctx = tokenClaims ? null : await requireAuth();
+
     const [payment] = await db
       .select()
       .from(payments)
@@ -26,12 +37,16 @@ export async function GET(
       .where(eq(residents.id, payment.residentId))
       .limit(1);
 
-    if (ctx.activeRole === "RESIDENT") {
-      if (resident?.userId !== ctx.userId) {
+    if (tokenClaims) {
+      if (payment.organizationId !== tokenClaims.organizationId) {
+        throw new ForbiddenError("Document link does not match this organization");
+      }
+    } else if (ctx!.activeRole === "RESIDENT") {
+      if (resident?.userId !== ctx!.userId) {
         throw new ForbiddenError("Cannot download another resident's receipt");
       }
     } else {
-      requirePermission(ctx, "payment:read", {
+      requirePermission(ctx!, "payment:read", {
         organizationId: payment.organizationId,
         propertyId: payment.propertyId,
       });
@@ -62,10 +77,13 @@ export async function GET(
       paidAt: payment.paidAt ?? payment.createdAt,
     });
 
+    const disposition = isInlineView ? "inline" : "attachment";
     return new NextResponse(new Uint8Array(pdf), {
       headers: {
         "Content-Type": "application/pdf",
-        "Content-Disposition": `attachment; filename="${payment.receiptNumber}.pdf"`,
+        "Content-Disposition": `${disposition}; filename="${payment.receiptNumber}.pdf"`,
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   } catch (error) {

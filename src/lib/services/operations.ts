@@ -21,6 +21,7 @@ import {
   utilityMeterReadings,
 } from "@/db/schema";
 import { writeAuditLog } from "@/lib/audit";
+import { buildSignedDocumentUrls } from "@/lib/auth/document-token";
 import { requirePermission, type AuthContext } from "@/lib/auth/session";
 import {
   formatDateIN,
@@ -32,7 +33,10 @@ import { getEnv } from "@/lib/env";
 import { AppError, ForbiddenError, NotFoundError } from "@/lib/errors";
 import { formatINR, splitAmountByWeights } from "@/lib/money";
 import { hasPermission } from "@/lib/rbac/policies";
-import { sendRentDueEmail } from "@/lib/notifications/email";
+import {
+  sendNoticeNotificationEmail,
+  sendRentDueEmail,
+} from "@/lib/notifications/email";
 import {
   deliverResidentAlertToPhone,
   normalizeWhatsAppPhone,
@@ -312,6 +316,8 @@ export async function publishAnnouncementAndNotify(
     body: string;
     isUrgent?: boolean;
     sendWhatsApp?: boolean;
+    sendEmail?: boolean;
+    appBaseUrl?: string;
   }
 ) {
   requirePermission(ctx, "announcement:manage", {
@@ -345,6 +351,7 @@ export async function publishAnnouncementAndNotify(
       );
 
     const recipients = new Set<string>();
+    const recipientRoleMap = new Map<string, string>();
     for (const a of assignments) {
       if (input.propertyId && a.propertyId && a.propertyId !== input.propertyId) {
         continue;
@@ -356,6 +363,9 @@ export async function publishAnnouncementAndNotify(
         continue;
       }
       recipients.add(a.userId);
+      if (!recipientRoleMap.has(a.userId)) {
+        recipientRoleMap.set(a.userId, a.role);
+      }
     }
 
     if (!input.sendWhatsApp) {
@@ -375,79 +385,110 @@ export async function publishAnnouncementAndNotify(
       }
     }
 
-    return { announcement: announcement!, recipients: Array.from(recipients) };
+    return {
+      announcement: announcement!,
+      recipients: Array.from(recipients),
+      recipientRoleMap,
+    };
   });
 
-  if (input.sendWhatsApp) {
-    const includesResidents =
-      input.targetRoles.includes("ALL") || input.targetRoles.includes("RESIDENT");
+  const needsWhatsApp = Boolean(input.sendWhatsApp);
+  const needsEmail = input.sendEmail !== false;
 
-    const [[org], [propRow], residentRows, userRows, noLoginResidents] =
-      await Promise.all([
-        dbClient
-          .select({
-            whatsappEnabled: organizations.whatsappEnabled,
-            whatsappPhoneNumberId: organizations.whatsappPhoneNumberId,
-            whatsappBusinessNumber: organizations.whatsappBusinessNumber,
-          })
-          .from(organizations)
-          .where(eq(organizations.id, ctx.organizationId!))
-          .limit(1),
-        input.propertyId
-          ? dbClient
-              .select({ name: properties.name })
-              .from(properties)
-              .where(eq(properties.id, input.propertyId))
-              .limit(1)
-          : Promise.resolve([]),
-        created.recipients.length > 0
-          ? dbClient
-              .select({
-                userId: residents.userId,
-                fullName: residents.fullName,
-                phone: residents.phone,
-                whatsappOptIn: residents.whatsappOptIn,
-              })
-              .from(residents)
-              .where(
-                and(
-                  eq(residents.organizationId, ctx.organizationId!),
-                  inArray(residents.userId, created.recipients)
-                )
-              )
-          : Promise.resolve([]),
-        created.recipients.length > 0
-          ? dbClient
-              .select({
-                id: users.id,
-                fullName: users.fullName,
-                phone: users.phone,
-              })
-              .from(users)
-              .where(inArray(users.id, created.recipients))
-          : Promise.resolve([]),
-        includesResidents
-          ? dbClient
-              .select({
-                id: residents.id,
-                fullName: residents.fullName,
-                phone: residents.phone,
-                email: residents.email,
-                whatsappOptIn: residents.whatsappOptIn,
-              })
-              .from(residents)
-              .where(
-                and(
-                  eq(residents.organizationId, ctx.organizationId!),
-                  isNull(residents.userId),
-                  input.propertyId
-                    ? eq(residents.primaryPropertyId, input.propertyId)
-                    : undefined
-                )
-              )
-          : Promise.resolve([]),
-      ]);
+  if (!needsWhatsApp && !needsEmail) {
+    return created.announcement;
+  }
 
+  const includesResidents =
+    input.targetRoles.includes("ALL") || input.targetRoles.includes("RESIDENT");
+
+  const [[org], [propRow], residentRows, userRows, noLoginResidents] =
+    await Promise.all([
+      needsWhatsApp
+        ? dbClient
+            .select({
+              whatsappEnabled: organizations.whatsappEnabled,
+              whatsappPhoneNumberId: organizations.whatsappPhoneNumberId,
+              whatsappBusinessNumber: organizations.whatsappBusinessNumber,
+            })
+            .from(organizations)
+            .where(eq(organizations.id, ctx.organizationId!))
+            .limit(1)
+        : Promise.resolve([]),
+      input.propertyId
+        ? dbClient
+            .select({ name: properties.name })
+            .from(properties)
+            .where(eq(properties.id, input.propertyId))
+            .limit(1)
+        : Promise.resolve([]),
+      needsWhatsApp && created.recipients.length > 0
+        ? dbClient
+            .select({
+              userId: residents.userId,
+              fullName: residents.fullName,
+              phone: residents.phone,
+              whatsappOptIn: residents.whatsappOptIn,
+            })
+            .from(residents)
+            .where(
+              and(
+                eq(residents.organizationId, ctx.organizationId!),
+                inArray(residents.userId, created.recipients)
+              )
+            )
+        : Promise.resolve([]),
+      created.recipients.length > 0
+        ? dbClient
+            .select({
+              id: users.id,
+              fullName: users.fullName,
+              email: users.email,
+              phone: users.phone,
+              isActive: users.isActive,
+            })
+            .from(users)
+            .where(inArray(users.id, created.recipients))
+        : Promise.resolve([]),
+      includesResidents
+        ? dbClient
+            .select({
+              id: residents.id,
+              fullName: residents.fullName,
+              phone: residents.phone,
+              email: residents.email,
+              onboardingToken: residents.onboardingToken,
+              onboardingStatus: residents.onboardingStatus,
+              whatsappOptIn: residents.whatsappOptIn,
+            })
+            .from(residents)
+            .where(
+              and(
+                eq(residents.organizationId, ctx.organizationId!),
+                isNull(residents.userId),
+                input.propertyId
+                  ? eq(residents.primaryPropertyId, input.propertyId)
+                  : undefined
+              )
+            )
+        : Promise.resolve([]),
+    ]);
+
+  const userById = new Map(userRows.map((u) => [u.id, u]));
+  const scopeName = propRow?.name ?? "Hostel Management";
+
+  let whatsappStats:
+    | {
+        totalTargeted: number;
+        whatsappSentCount: number;
+        fallbackInAppCount: number;
+        skippedOptOutCount: number;
+        invalidPhoneCount: number;
+        whatsappReadyLinks: WhatsAppReadyBatchItem[];
+      }
+    | undefined;
+
+  if (needsWhatsApp) {
     const residentByUser = new Map<
       string,
       { fullName: string; phone: string | null; whatsappOptIn: boolean }
@@ -462,8 +503,6 @@ export async function publishAnnouncementAndNotify(
       }
     }
 
-    const userById = new Map(userRows.map((u) => [u.id, u]));
-    const scopeName = propRow?.name ?? "Hostel Management";
     const fullNoticeText = `${input.isUrgent ? "URGENT NOTICE" : "Notice"} (${scopeName}): ${input.title}\n\n${input.body}`;
     const noticeTemplateName = getEnv().WHATSAPP_NOTICE_TEMPLATE_NAME?.trim() || null;
 
@@ -580,20 +619,83 @@ export async function publishAnnouncementAndNotify(
       }
     });
 
-    return {
-      ...created.announcement,
-      whatsappStats: {
-        totalTargeted: created.recipients.length + noLoginResidents.length,
-        whatsappSentCount,
-        fallbackInAppCount,
-        skippedOptOutCount,
-        invalidPhoneCount,
-        whatsappReadyLinks,
-      },
+    whatsappStats = {
+      totalTargeted: created.recipients.length + noLoginResidents.length,
+      whatsappSentCount,
+      fallbackInAppCount,
+      skippedOptOutCount,
+      invalidPhoneCount,
+      whatsappReadyLinks,
     };
   }
 
-  return created.announcement;
+  let emailStats: { totalWithEmail: number; emailSentCount: number } | undefined;
+  if (needsEmail) {
+    const cleanBase = (input.appBaseUrl ?? getEnv().NEXT_PUBLIC_APP_URL).replace(/\/+$/, "");
+    const emailTargets = new Map<
+      string,
+      { email: string; fullName: string; viewUrl: string }
+    >();
+
+    for (const userId of created.recipients) {
+      const user = userById.get(userId);
+      if (!user?.isActive || !user.email) continue;
+      const normalized = user.email.trim().toLowerCase();
+      if (!normalized || emailTargets.has(normalized)) continue;
+      const role = created.recipientRoleMap.get(userId);
+      const portalPath =
+        role === "RESIDENT"
+          ? "/portal"
+          : role === "PARENT_GUARDIAN"
+            ? "/guardian"
+            : "/communications";
+      emailTargets.set(normalized, {
+        email: user.email,
+        fullName: user.fullName,
+        viewUrl: `${cleanBase}${portalPath}`,
+      });
+    }
+
+    for (const r of noLoginResidents) {
+      if (!r.email) continue;
+      const normalized = r.email.trim().toLowerCase();
+      if (!normalized || emailTargets.has(normalized)) continue;
+      const viewPath =
+        r.onboardingToken && r.onboardingStatus !== "VERIFIED"
+          ? `/onboarding/${r.onboardingToken}`
+          : "/portal";
+      emailTargets.set(normalized, {
+        email: r.email,
+        fullName: r.fullName,
+        viewUrl: `${cleanBase}${viewPath}`,
+      });
+    }
+
+    let emailSentCount = 0;
+    await runInBatches(Array.from(emailTargets.values()), 5, async (target) => {
+      const res = await sendNoticeNotificationEmail({
+        to: target.email,
+        fullName: target.fullName,
+        propertyName: scopeName,
+        title: input.title,
+        body: input.body,
+        isUrgent: Boolean(input.isUrgent),
+        viewUrl: target.viewUrl,
+      }).catch(() => ({ sent: false }));
+      if (res.sent) emailSentCount++;
+    });
+
+    emailStats = {
+      totalWithEmail: emailTargets.size,
+      emailSentCount,
+    };
+  }
+
+  return {
+    ...created.announcement,
+    ...(whatsappStats ? { whatsappStats } : {}),
+    ...(emailStats ? { emailStats } : {}),
+  };
 }
 
 export async function dispatchBulkRentDueReminders(
@@ -666,6 +768,7 @@ export async function dispatchBulkRentDueReminders(
   const candidateRows = await dbClient
     .select({
       invoiceId: invoices.id,
+      organizationId: invoices.organizationId,
       invoiceNumber: invoices.invoiceNumber,
       cycleKey: invoices.cycleKey,
       totalPaise: invoices.totalPaise,
@@ -676,6 +779,7 @@ export async function dispatchBulkRentDueReminders(
       residentName: residents.fullName,
       phone: residents.phone,
       email: residents.email,
+      userEmail: users.email,
       whatsappOptIn: residents.whatsappOptIn,
       onboardingToken: residents.onboardingToken,
       onboardingStatus: residents.onboardingStatus,
@@ -684,6 +788,7 @@ export async function dispatchBulkRentDueReminders(
     })
     .from(invoices)
     .innerJoin(residents, eq(invoices.residentId, residents.id))
+    .leftJoin(users, eq(residents.userId, users.id))
     .innerJoin(properties, eq(invoices.propertyId, properties.id))
     .where(and(...invoiceFilters));
 
@@ -718,9 +823,16 @@ export async function dispatchBulkRentDueReminders(
         ? `${cleanBase}/onboarding/${row.onboardingToken}`
         : `${cleanBase}/portal`;
 
+    const pdfUrls = await buildSignedDocumentUrls(
+      cleanBase,
+      "INVOICE",
+      row.invoiceId,
+      row.organizationId
+    );
+    const recipientEmail = row.email ?? row.userEmail;
     const statusLine = isOverdue ? "Overdue Payment Reminder" : "Monthly Rent Due Reminder";
     const upiHint = merchantUpiVpa ? `\nMerchant UPI ID: ${merchantUpiVpa}` : "";
-    const whatsappText = `${statusLine} — ${row.propertyName}\n\nHello ${row.residentName}, invoice ${row.invoiceNumber} (${row.cycleKey}) has a pending balance of ${amountFormatted} (${isOverdue ? "was due" : "due by"} ${dueDateFormatted}).\n\nPay online via UPI & download receipt:\n${actionLink}${upiHint}\n\nPlease ignore if already paid.`;
+    const whatsappText = `${statusLine} — ${row.propertyName}\n\nHello ${row.residentName}, invoice ${row.invoiceNumber} (${row.cycleKey}) has a pending balance of ${amountFormatted} (${isOverdue ? "was due" : "due by"} ${dueDateFormatted}).\n\nView Invoice PDF:\n${pdfUrls.viewUrl}\n\nPay online via UPI & download receipt:\n${actionLink}${upiHint}\n\nPlease ignore if already paid.`;
 
     const templatePayload = rentTemplateName
       ? {
@@ -775,7 +887,7 @@ export async function dispatchBulkRentDueReminders(
           invoiceId: row.invoiceId,
           residentName: row.residentName,
           phone: row.phone,
-          email: row.email,
+          email: recipientEmail,
           invoiceNumber: row.invoiceNumber,
           amountFormatted,
           dueDateFormatted,
@@ -816,7 +928,7 @@ export async function dispatchBulkRentDueReminders(
           invoiceId: row.invoiceId,
           residentName: row.residentName,
           phone: row.phone,
-          email: row.email,
+          email: recipientEmail,
           invoiceNumber: row.invoiceNumber,
           amountFormatted,
           dueDateFormatted,
@@ -829,9 +941,9 @@ export async function dispatchBulkRentDueReminders(
       }
     }
 
-    if (input.includeEmail && row.email) {
+    if (input.includeEmail && recipientEmail) {
       const emailRes = await sendRentDueEmail({
-        to: row.email,
+        to: recipientEmail,
         fullName: row.residentName,
         propertyName: row.propertyName,
         invoiceNumber: row.invoiceNumber,
@@ -839,6 +951,8 @@ export async function dispatchBulkRentDueReminders(
         dueAmountFormatted: amountFormatted,
         dueDateFormatted,
         actionUrl: actionLink,
+        viewPdfUrl: pdfUrls.viewUrl,
+        downloadPdfUrl: pdfUrls.downloadUrl,
         isOverdue,
       });
       if (emailRes.sent) emailSentCount++;

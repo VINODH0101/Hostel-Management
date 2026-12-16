@@ -695,9 +695,19 @@ export default function ResidentPortalPage() {
                                 {inv.cycleKey} · {formatINR(inv.totalPaise)} ({formatStatusLabel(inv.status)})
                               </p>
                             </div>
-                            <a href={`/api/invoices/${inv.id}/pdf`} className="text-primary underline">
-                              Invoice PDF
-                            </a>
+                            <div className="flex items-center gap-3">
+                              <a
+                                href={`/api/invoices/${inv.id}/pdf?view=1`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-primary underline"
+                              >
+                                View PDF
+                              </a>
+                              <a href={`/api/invoices/${inv.id}/pdf`} className="text-primary underline">
+                                Download
+                              </a>
+                            </div>
                           </div>
                         ))}
                         <PaginationControls
@@ -726,9 +736,19 @@ export default function ResidentPortalPage() {
                                 {formatINR(p.amountPaise)} · {formatStatusLabel(p.status)}
                               </p>
                             </div>
-                            <a href={`/api/payments/${p.id}/receipt`} className="text-primary underline">
-                              Receipt PDF
-                            </a>
+                            <div className="flex items-center gap-3">
+                              <a
+                                href={`/api/payments/${p.id}/receipt?view=1`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-primary underline"
+                              >
+                                View PDF
+                              </a>
+                              <a href={`/api/payments/${p.id}/receipt`} className="text-primary underline">
+                                Download
+                              </a>
+                            </div>
                           </div>
                         ))}
                         <PaginationControls

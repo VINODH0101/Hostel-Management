@@ -148,6 +148,7 @@ const actionSchema = z.discriminatedUnion("action", [
     body: z.string().min(5).max(2000),
     isUrgent: z.boolean().optional(),
     sendWhatsApp: z.boolean().optional(),
+    sendEmail: z.boolean().optional(),
   }),
   z.object({
     action: z.literal("DISPATCH_OVERDUE_REMINDERS"),
@@ -181,7 +182,10 @@ export async function POST(request: Request) {
     const body = actionSchema.parse(await request.json());
 
     if (body.action === "PUBLISH_ANNOUNCEMENT") {
-      const announcement = await publishAnnouncementAndNotify(db, ctx, body);
+      const announcement = await publishAnnouncementAndNotify(db, ctx, {
+        ...body,
+        appBaseUrl: resolveAppBaseUrl(request),
+      });
       return NextResponse.json({ announcement }, { status: 201 });
     }
 

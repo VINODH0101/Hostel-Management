@@ -10,10 +10,16 @@ import {
   payments,
   properties,
   residents,
+  users,
 } from "@/db/schema";
+import { buildSignedDocumentUrls } from "@/lib/auth/document-token";
 import { formatDateIN } from "@/lib/date";
 import { getEnv } from "@/lib/env";
 import { formatINR } from "@/lib/money";
+import {
+  sendActivityNotificationEmail,
+  sendPaymentReceiptEmail,
+} from "./email";
 import {
   buildResidentOnboardingInviteMessage,
   buildWhatsAppChatUrl,
@@ -40,11 +46,35 @@ export const onboardingWhatsAppDispatchOptionsSchema = z.object({
 });
 
 export function resolveAppBaseUrl(request: Request): string {
-  const forwardedHost = request.headers.get("x-forwarded-host");
-  const forwardedProto = request.headers.get("x-forwarded-proto") ?? "https";
+  const configured = getEnv().NEXT_PUBLIC_APP_URL.replace(/\/+$/, "");
+  const isLocalConfigured =
+    !configured ||
+    configured.includes("://localhost") ||
+    configured.includes("://127.0.0.1");
+  if (!isLocalConfigured) {
+    return configured;
+  }
+
+  const forwardedHost = request.headers
+    .get("x-forwarded-host")
+    ?.split(",")[0]
+    ?.trim();
+  const forwardedProto =
+    request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim() || "https";
   if (forwardedHost) {
     return `${forwardedProto}://${forwardedHost}`;
   }
+
+  const hostHeader = request.headers.get("host")?.split(",")[0]?.trim();
+  if (hostHeader) {
+    const proto = request.url.startsWith("https://")
+      ? "https"
+      : hostHeader.startsWith("localhost") || hostHeader.startsWith("127.0.0.1")
+        ? "http"
+        : forwardedProto;
+    return `${proto}://${hostHeader}`;
+  }
+
   try {
     const reqUrl = new URL(request.url);
     if (reqUrl.origin && reqUrl.origin !== "null") {
@@ -53,7 +83,7 @@ export function resolveAppBaseUrl(request: Request): string {
   } catch {
     // fallback to configured app URL
   }
-  return getEnv().NEXT_PUBLIC_APP_URL.replace(/\/$/, "");
+  return configured;
 }
 
 export function resolveOnboardingAbsoluteUrl(
@@ -852,9 +882,15 @@ export async function notifyGeneratedInvoicesWhatsApp(
     const amountFormatted = formatINR(duePaise);
     const dueDateFormatted = formatDateIN(row.dueDate);
     const safeBody = `${row.invoiceNumber} (${row.cycleKey}): ${amountFormatted} due by ${dueDateFormatted}.`;
+    const pdfUrls = await buildSignedDocumentUrls(
+      cleanBase,
+      "INVOICE",
+      row.invoiceId,
+      row.organizationId
+    );
     const whatsappText = row.residentUserId
-      ? `Rent & Fee Bill Ready — ${row.propertyName}\n\nHello ${row.residentName}, your bill ${row.invoiceNumber} (${row.cycleKey}) of ${amountFormatted} is due by ${dueDateFormatted}.\n\nPay online via UPI & view receipts here:\n${actionLink}`
-      : `Rent & Fee Bill Ready — ${row.propertyName}\n\nHello ${row.residentName}, your bill ${row.invoiceNumber} (${row.cycleKey}) of ${amountFormatted} is due by ${dueDateFormatted}.\n\nSet your portal password & pay online here:\n${actionLink}`;
+      ? `Rent & Fee Bill Ready — ${row.propertyName}\n\nHello ${row.residentName}, your bill ${row.invoiceNumber} (${row.cycleKey}) of ${amountFormatted} is due by ${dueDateFormatted}.\n\nView Invoice PDF:\n${pdfUrls.viewUrl}\n\nPay online via UPI & view receipts here:\n${actionLink}`
+      : `Rent & Fee Bill Ready — ${row.propertyName}\n\nHello ${row.residentName}, your bill ${row.invoiceNumber} (${row.cycleKey}) of ${amountFormatted} is due by ${dueDateFormatted}.\n\nView Invoice PDF:\n${pdfUrls.viewUrl}\n\nSet your portal password & pay online here:\n${actionLink}`;
 
     const res = await deliverResidentAlertToPhone(dbClient, {
       organizationId: row.organizationId,
@@ -915,6 +951,7 @@ export async function notifyPaymentReceiptWhatsApp(
   phone: string | null;
   receiptNumber: string | null;
   residentName: string | null;
+  emailSent?: boolean;
 }> {
   const [row] = await dbClient
     .select({
@@ -926,12 +963,15 @@ export async function notifyPaymentReceiptWhatsApp(
       status: payments.status,
       residentName: residents.fullName,
       residentUserId: residents.userId,
+      residentEmail: residents.email,
+      userEmail: users.email,
       phone: residents.phone,
       whatsappOptIn: residents.whatsappOptIn,
       propertyName: properties.name,
     })
     .from(payments)
     .innerJoin(residents, eq(payments.residentId, residents.id))
+    .leftJoin(users, eq(residents.userId, users.id))
     .innerJoin(properties, eq(payments.propertyId, properties.id))
     .where(eq(payments.id, paymentId))
     .limit(1);
@@ -943,14 +983,22 @@ export async function notifyPaymentReceiptWhatsApp(
       phone: null,
       receiptNumber: null,
       residentName: null,
+      emailSent: false,
     };
   }
 
   const cleanBase = appBaseUrl.replace(/\/$/, "");
-  const receiptUrl = `${cleanBase}/api/payments/${row.paymentId}/receipt`;
+  const pdfUrls = await buildSignedDocumentUrls(
+    cleanBase,
+    "RECEIPT",
+    row.paymentId,
+    row.organizationId
+  );
+  const receiptUrl = pdfUrls.viewUrl;
   const portalUrl = `${cleanBase}/portal`;
-  const safeBody = `Receipt ${row.receiptNumber} for ${formatINR(row.amountPaise)} confirmed via ${row.method}.`;
-  const whatsappText = `Payment Receipt Confirmed — ${row.propertyName}\n\nThank you ${row.residentName}! We received ${formatINR(row.amountPaise)} (${row.method}).\nReceipt No: ${row.receiptNumber}\n\nView PDF Receipt:\n${receiptUrl}\n\nResident Portal:\n${portalUrl}`;
+  const amountFormatted = formatINR(row.amountPaise);
+  const safeBody = `Receipt ${row.receiptNumber} for ${amountFormatted} confirmed via ${row.method}.`;
+  const whatsappText = `Payment Receipt Confirmed — ${row.propertyName}\n\nThank you ${row.residentName}! We received ${amountFormatted} (${row.method}).\nReceipt No: ${row.receiptNumber}\n\nView PDF Receipt:\n${receiptUrl}\n\nResident Portal:\n${portalUrl}`;
 
   const res = await deliverResidentAlertToPhone(dbClient, {
     organizationId: row.organizationId,
@@ -964,11 +1012,29 @@ export async function notifyPaymentReceiptWhatsApp(
     previewUrl: true,
   });
 
+  const recipientEmail = row.residentEmail ?? row.userEmail;
+  let emailSent = false;
+  if (recipientEmail) {
+    const emailRes = await sendPaymentReceiptEmail({
+      to: recipientEmail,
+      fullName: row.residentName,
+      propertyName: row.propertyName,
+      receiptNumber: row.receiptNumber,
+      amountFormatted,
+      method: row.method,
+      viewPdfUrl: pdfUrls.viewUrl,
+      downloadPdfUrl: pdfUrls.downloadUrl,
+      portalUrl,
+    }).catch(() => ({ sent: false }));
+    emailSent = emailRes.sent;
+  }
+
   return {
     ...res,
     phone: row.phone,
     receiptNumber: row.receiptNumber,
     residentName: row.residentName,
+    emailSent,
   };
 }
 
@@ -988,13 +1054,17 @@ export async function notifyTicketUpdateWhatsApp(
       organizationId: maintenanceTickets.organizationId,
       ticketCode: maintenanceTickets.ticketCode,
       title: maintenanceTickets.title,
+      residentName: residents.fullName,
       residentUserId: residents.userId,
+      residentEmail: residents.email,
+      userEmail: users.email,
       phone: residents.phone,
       whatsappOptIn: residents.whatsappOptIn,
       propertyName: properties.name,
     })
     .from(maintenanceTickets)
     .innerJoin(residents, eq(maintenanceTickets.residentId, residents.id))
+    .leftJoin(users, eq(residents.userId, users.id))
     .innerJoin(properties, eq(maintenanceTickets.propertyId, properties.id))
     .where(eq(maintenanceTickets.id, ticketId))
     .limit(1);
@@ -1015,6 +1085,18 @@ export async function notifyTicketUpdateWhatsApp(
     whatsappText: `Maintenance Update — ${row.propertyName}\n\nTicket ${row.ticketCode} (${row.title}) is now ${statusWord}.\nNote: ${comment}\n\nPortal: ${cleanBase}/portal`,
     previewUrl: false,
   });
+
+  const recipientEmail = row.residentEmail ?? row.userEmail;
+  if (recipientEmail) {
+    await sendActivityNotificationEmail({
+      to: recipientEmail,
+      fullName: row.residentName,
+      subject: `Maintenance Update (${row.ticketCode}) — ${row.propertyName}`,
+      message: `Your maintenance ticket ${row.ticketCode} (${row.title}) at ${row.propertyName} is now ${statusWord}.\n\nUpdate note: ${comment}`,
+      actionLabel: "View Ticket in Portal",
+      actionUrl: `${cleanBase}/portal`,
+    }).catch(() => null);
+  }
 }
 
 export async function notifyLeavePassDecisionWhatsApp(
@@ -1030,11 +1112,14 @@ export async function notifyLeavePassDecisionWhatsApp(
       status: leavePasses.status,
       residentUserId: residents.userId,
       residentName: residents.fullName,
+      residentEmail: residents.email,
+      userEmail: users.email,
       phone: residents.phone,
       whatsappOptIn: residents.whatsappOptIn,
     })
     .from(leavePasses)
     .innerJoin(residents, eq(leavePasses.residentId, residents.id))
+    .leftJoin(users, eq(residents.userId, users.id))
     .where(eq(leavePasses.id, passId))
     .limit(1);
 
@@ -1060,6 +1145,22 @@ export async function notifyLeavePassDecisionWhatsApp(
     whatsappText,
     previewUrl: true,
   });
+
+  const recipientEmail = row.residentEmail ?? row.userEmail;
+  if (recipientEmail) {
+    await sendActivityNotificationEmail({
+      to: recipientEmail,
+      fullName: row.residentName,
+      subject: `Gate Pass ${row.passCode} ${statusWord.toUpperCase()} — HostelOps`,
+      message:
+        row.status === "APPROVED"
+          ? `Your leave & exit pass ${row.passCode} for ${row.destination} is approved. Open your Resident Portal to display your QR code at the gate.`
+          : `Your leave pass ${row.passCode} for ${row.destination} has been ${statusWord}. Check Resident Portal for details.`,
+      actionLabel:
+        row.status === "APPROVED" ? "Open Gate Pass & QR" : "View Leave Status",
+      actionUrl: `${cleanBase}/portal`,
+    }).catch(() => null);
+  }
 }
 
 export type MetaWebhookPayload = {
