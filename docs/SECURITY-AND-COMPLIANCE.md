@@ -37,7 +37,8 @@ Applied to all routes (`/:path*`):
 - `Permissions-Policy: camera=(), microphone=(), geolocation=()`
 - `X-DNS-Prefetch-Control: off`
 - `Strict-Transport-Security: max-age=63072000; includeSubDomains; preload`
-- `Content-Security-Policy`: `default-src 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`, plus `upgrade-insecure-requests` on HTTPS production deployments.
+- `Content-Security-Policy`: `default-src 'self'`, `worker-src 'self'`, `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`, plus `upgrade-insecure-requests` on HTTPS production deployments.
+- Dedicated `/sw.js` headers (`Content-Type: application/javascript; charset=utf-8`, `Cache-Control: no-cache, no-store, must-revalidate`, `Content-Security-Policy: default-src 'self'; script-src 'self'`), while `public/sw.js` never caches `/api/*` or authenticated HTML responses (only static `/offline.html`).
 
 ---
 

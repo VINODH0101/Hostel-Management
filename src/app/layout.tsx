@@ -1,5 +1,6 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { JetBrains_Mono, Plus_Jakarta_Sans } from "next/font/google";
+import { PwaBootstrap } from "@/components/pwa/pwa-bootstrap";
 import { ToastProvider } from "@/components/ui/toast";
 import "./globals.css";
 
@@ -16,9 +17,32 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
+  applicationName: "HostelOps",
   title: "HostelOps — Residential Accommodation & Hostel Management",
   description:
     "End-to-end hostel, PG, co-living, and institutional accommodation operations, financial ledger, and resident self-service platform.",
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "default",
+    title: "HostelOps",
+  },
+  icons: {
+    icon: [
+      { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: "/icons/apple-touch-icon.png",
+  },
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#4f46e5" },
+    { media: "(prefers-color-scheme: dark)", color: "#0b0f19" },
+  ],
 };
 
 // Applied before paint so a saved dark theme never flashes light on reload.
@@ -39,7 +63,10 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: themeBootstrap }} />
       </head>
       <body className="min-h-full flex flex-col bg-background text-foreground selection:bg-primary/15 selection:text-primary">
-        <ToastProvider>{children}</ToastProvider>
+        <ToastProvider>
+          {children}
+          <PwaBootstrap />
+        </ToastProvider>
       </body>
     </html>
   );

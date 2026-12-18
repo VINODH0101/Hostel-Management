@@ -43,6 +43,9 @@ const envSchema = z.object({
   MERCHANT_UPI_VPA: z.string().optional(),
   MERCHANT_UPI_NAME: z.string().optional(),
   ENABLE_DEMO_LOGIN: z.enum(["true", "false"]).optional(),
+  ANDROID_PACKAGE_NAME: z.string().optional(),
+  ANDROID_SHA256_FINGERPRINTS: z.string().optional(),
+  ANDROID_APK_URL: z.string().optional(),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;
@@ -90,6 +93,10 @@ export function getEnv(): AppEnv {
     MERCHANT_UPI_VPA: process.env.MERCHANT_UPI_VPA || undefined,
     MERCHANT_UPI_NAME: process.env.MERCHANT_UPI_NAME || undefined,
     ENABLE_DEMO_LOGIN: process.env.ENABLE_DEMO_LOGIN || undefined,
+    ANDROID_PACKAGE_NAME: process.env.ANDROID_PACKAGE_NAME || undefined,
+    ANDROID_SHA256_FINGERPRINTS:
+      process.env.ANDROID_SHA256_FINGERPRINTS || undefined,
+    ANDROID_APK_URL: process.env.ANDROID_APK_URL || undefined,
   });
 
   if (!parsed.success) {

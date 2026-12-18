@@ -321,4 +321,59 @@ test.describe("HostelOps End-to-End Browser Journeys", () => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("Android PWA manifest, launcher icons, /app download page, APK endpoint, strict /sw.js headers, offline fallback, and assetlinks endpoint work cleanly", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const [mfRes, icon192Res, maskIconRes, swRes, offlineRes, assetRes, apkRes] =
+      await Promise.all([
+        page.request.get("/manifest.webmanifest"),
+        page.request.get("/icons/icon-192.png"),
+        page.request.get("/icons/icon-maskable-512.png"),
+        page.request.get("/sw.js"),
+        page.request.get("/offline.html"),
+        page.request.get("/.well-known/assetlinks.json"),
+        page.request.get("/api/downloads/android"),
+      ]);
+
+    expect(mfRes.status()).toBe(200);
+    const mf = (await mfRes.json()) as { display?: string; short_name?: string };
+    expect(mf.display).toBe("standalone");
+    expect(mf.short_name).toBe("HostelOps");
+
+    expect(icon192Res.status()).toBe(200);
+    expect(icon192Res.headers()["content-type"]).toContain("image/png");
+    expect(maskIconRes.status()).toBe(200);
+    expect(maskIconRes.headers()["content-type"]).toContain("image/png");
+
+    expect(swRes.status()).toBe(200);
+    expect(swRes.headers()["content-type"]).toContain("application/javascript");
+    expect(swRes.headers()["cache-control"]).toBe("no-cache, no-store, must-revalidate");
+    expect(swRes.headers()["content-security-policy"]).toBe(
+      "default-src 'self'; script-src 'self'"
+    );
+
+    expect(offlineRes.status()).toBe(200);
+    expect(await offlineRes.text()).toContain("You are currently offline");
+
+    expect(assetRes.status()).toBe(200);
+    expect(await assetRes.json()).toEqual([]);
+
+    expect(apkRes.status()).toBe(404);
+    expect(apkRes.headers()["cache-control"]).toContain("no-store");
+    const apkJson = (await apkRes.json()) as { error?: { code?: string } };
+    expect(apkJson.error?.code).toBe("APK_NOT_PUBLISHED");
+
+    await page.goto("/app", { waitUntil: "domcontentloaded" });
+    await expect(
+      page.getByRole("heading", { name: /Get HostelOps on Android/i })
+    ).toBeVisible({ timeout: 15000 });
+    await expect(
+      page.getByText(/Instant Chrome App Install Ready|Signed APK Ready/i)
+    ).toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
 });

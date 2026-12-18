@@ -100,6 +100,16 @@ export function AuthPortal({
         ) : (
           <SignUpForm onSwitchToSignIn={() => setActiveTab("signin")} />
         )}
+
+        <div className="border-t border-border pt-4 text-center text-xs text-muted-foreground">
+          <span>On an Android phone? </span>
+          <Link
+            href="/app"
+            className="font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+          >
+            Get the HostelOps Android App (APK / Install)
+          </Link>
+        </div>
       </div>
     </div>
   );

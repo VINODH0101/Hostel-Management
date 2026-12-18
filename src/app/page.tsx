@@ -47,6 +47,9 @@ export default function HomePage() {
             <a href="#pricing" className="transition-colors hover:text-foreground">
               Plans
             </a>
+            <Link href="/app" className="transition-colors hover:text-foreground">
+              Android App
+            </Link>
             {showDemo && (
               <Link href="/demo" className="transition-colors hover:text-foreground">
                 Live Demo
@@ -333,6 +336,9 @@ export default function HomePage() {
                 Live demos
               </Link>
             )}
+            <Link href="/app" className="transition-colors hover:text-foreground">
+              Android App
+            </Link>
             <Link href="/login" className="transition-colors hover:text-foreground">
               Sign in
             </Link>
@@ -340,11 +346,6 @@ export default function HomePage() {
               Start free
             </Link>
             <span>&copy; {new Date().getFullYear()} HostelOps</span>
-            {showDemo && (
-              <Link href="/demo" className="transition-colors hover:text-foreground">
-                Live Demo
-              </Link>
-            )}
           </nav>
         </div>
       </footer>

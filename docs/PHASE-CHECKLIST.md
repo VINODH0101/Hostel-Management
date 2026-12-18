@@ -66,8 +66,8 @@ See [BUGFIX-AND-FEATURES-CHECKLIST.md](./BUGFIX-AND-FEATURES-CHECKLIST.md) for t
 ## Phase 8 — Local & CI Verification
 - [x] Realistic multi-property demo seed (`npm run db:seed`) with verified emails and second approver
 - [x] TypeScript (`tsc --noEmit`), ESLint (`eslint`), and `next build` passing with 0 errors/warnings
-- [x] Vitest unit & integration suites passing (`8/8` test files, `43/43` tests)
-- [x] Playwright Chromium E2E test suite (`8` browser journeys in `tests/e2e/smoke.spec.ts` against `next start -p 3005`, verifying production login form, hidden demo UI, security headers, overview capacity, Finance, Resident UPI checkout, Maintenance, Security tab routing, WhatsApp dual-phone invite, signed PDF view/download links, Notice emails, and Guardian views; automated in `.github/workflows/ci.yml`)
+- [x] Vitest unit & integration suites passing (`8/8` test files, `45/45` tests)
+- [x] Playwright Chromium E2E test suite (`9` browser journeys in `tests/e2e/smoke.spec.ts` against `next start -p 3005`, verifying production login form, hidden demo UI, security headers, overview capacity, Finance, Resident UPI checkout, Maintenance, Security tab routing, WhatsApp dual-phone invite, signed PDF view/download links, Notice emails, `/app` & `/api/downloads/android` APK endpoint, PWA manifest/SW/assetlinks, and Guardian views; automated in `.github/workflows/ci.yml`)
 
 ## Phase 9 — Live Deployment
 - [x] Deployment configuration prepared (`vercel.json`, `docker-compose.yml`, `.github/workflows/ci.yml`, `docs/DEPLOYMENT.md`)

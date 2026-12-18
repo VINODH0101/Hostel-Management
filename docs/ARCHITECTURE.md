@@ -1,19 +1,20 @@
 # Architecture & Phase Contract — HostelOps SaaS Platform
 
 ## 1. Overview
-**HostelOps** is built end-to-end on **Next.js 16 (App Router)** for both frontend UI (**21** pages) and backend Route Handlers (**66** `/api/*` endpoints), backed by **PostgreSQL** via **Drizzle ORM** (supporting hosted PostgreSQL via `node-postgres` in production and zero-setup local WASM PostgreSQL via `@electric-sql/pglite` for local development and isolated tests).
+**HostelOps** is built end-to-end on **Next.js 16 (App Router)** for both frontend UI (**22** pages) and backend Route Handlers (**67** `/api/*` endpoints plus `/.well-known/assetlinks.json`), backed by **PostgreSQL** via **Drizzle ORM** (supporting hosted PostgreSQL via `node-postgres` in production and zero-setup local WASM PostgreSQL via `@electric-sql/pglite` for local development and isolated tests).
 
 Related documentation:
 - [Product & Operations Guide](./PRODUCT-GUIDE.md)
 - [WhatsApp Messaging Guide](./WHATSAPP-MESSAGING.md)
 - [REST API Reference](./API-REFERENCE.md)
 - [Security, Privacy & Financial Controls](./SECURITY-AND-COMPLIANCE.md)
+- [Android & PWA Packaging Guide](./ANDROID-PWA-GUIDE.md)
 - [BUGFIX-AND-FEATURES-CHECKLIST.md](./BUGFIX-AND-FEATURES-CHECKLIST.md)
 - [AI-Assisted Development Process](./AI-DEVELOPMENT-PROCESS.md)
 - [hostel-management-prd.md](../hostel-management-prd.md)
 
 ### Runtime stack
-- **Framework:** Next.js 16.5.1 App Router (React 19, TypeScript strict), **66** Route Handlers under `src/app/api`.
+- **Framework:** Next.js 16.5.1 App Router (React 19, TypeScript strict), **67** Route Handlers under `src/app/api`.
 - **UI:** Tailwind CSS v4 + Radix UI primitives (shadcn-style local components), Lucide icons.
 - **Data:** PostgreSQL + Drizzle ORM (**49** tables across `src/db/schema`); `@electric-sql/pglite` embedded fallback for local/test.
 - **Storage:** Native storage adapter (`src/lib/storage`) supporting Vercel Blob REST, AWS S3 / Cloudflare R2 SigV4, PostgreSQL `stored_file_blobs` serverless fallback, and local filesystem.
@@ -21,15 +22,18 @@ Related documentation:
 - **Notifications:** Meta WhatsApp Cloud API dispatcher (`src/lib/notifications/whatsapp.ts` & `whatsapp-links.ts`) with automatic `IN_APP` (`FALLBACK_IN_APP` + `wa.me`) fallback, plus Resend transactional emails (`src/lib/notifications/email.ts` — verification, staff invites, resident onboarding, password setup/reset, notice broadcasts, signed PDF invoice/receipt view & download links, and ticket/emergency/leave-pass updates).
 - **Validation:** Zod schemas (inline in route handlers; environment validated in `src/lib/env.ts`; upload magic bytes validated in `src/lib/storage/validation.ts`).
 - **Documents & exports:** `pdf-lib` (invoices, receipts, reports), `exceljs` (`.xlsx`), `papaparse` (RFC-4180 CSV with formula-injection escaping), `qrcode` (QR gate passes & reception onboarding QR).
-- **Testing & CI:** Vitest (`pool: "threads"`, **8** suites / **43** tests), Playwright (**8** Chromium E2E journeys against `next start`), and GitHub Actions (`.github/workflows/ci.yml`).
+- **Testing & CI:** Vitest (`pool: "threads"`, **8** suites / **44** tests), Playwright (**9** Chromium E2E journeys against `next start`), and GitHub Actions (`.github/workflows/ci.yml`).
 
 ## 2. Directory Structure
 ```text
 src/
   app/
-    layout.tsx               # Root layout: fonts, toast provider, pre-paint theme bootstrap
+    layout.tsx               # Root layout: fonts, Viewport, toast provider, PwaBootstrap, theme bootstrap
+    manifest.ts              # PWA Web App Manifest (/manifest.webmanifest) with standalone mode & shortcuts
     globals.css              # Tailwind v4 import, light/dark tokens, shared keyframes
     page.tsx                 # Public landing page (production-aware CTA labels)
+    .well-known/             # Android Play Store Digital Asset Links (assetlinks.json) route handler
+    app/                     # Dedicated /app Android APK download & PWA install guide page
     login/                   # Unified Sign In / Sign Up portal (AuthPortal, default Sign In tab)
     register/                # Unified Sign In / Sign Up portal (AuthPortal, default Sign Up tab)
     demo/                    # Dedicated Live Interactive Demo Hub (15 role accounts; gated in prod)
@@ -53,10 +57,11 @@ src/
       portal/                # Resident portal (dues, UPI QR checkout, deduction ack/dispute, complaints, leave/QR, docs)
       guardian/              # Verified parent/guardian portal (FR-22)
       platform/              # Platform Super Admin plans, quotas & audited support grants (FR-17)
-    api/                     # 66 scoped & paginated REST endpoints (see docs/API-REFERENCE.md)
+    api/                     # 67 scoped & paginated REST endpoints (see docs/API-REFERENCE.md)
   components/
     auth/                    # AuthPortal, SignInForm, SignUpForm, QuickDemoLauncher, demo-accounts catalog
     layout/                  # AppShell (grouped nav, top progress bar, role switcher AuthLoader, search)
+    pwa/                     # PwaBootstrap & AndroidDownloadCard (SW registration, install prompt & APK download)
     ui/                      # Accessible primitives + ActionFeedback, AuthLoader, PaginationControls, PasswordInput, ReasonDialog, Skeleton, OccupancyRing
     landing/                 # hero-preview interactive demo widget
     resident-invite-share-dialog.tsx # Private WhatsApp multi-target invite, direct message & Desk QR dialog
@@ -74,6 +79,7 @@ src/
     rbac/                    # 15-role permission matrix, getDefaultHomeRoute, scope & clinical guards
     storage/                 # index.ts (Vercel Blob/S3/DB/local) & validation.ts (magic bytes + 5MB limit)
     payments/                # gateway.ts (auto/razorpay/upi_direct/sandbox NPCI UPI & HMAC verification)
+    pwa/                     # apk.ts (ANDROID_APK_URL / local .apk resolver), assetlinks.ts, install-prompt.ts
     notifications/           # whatsapp.ts (Cloud API + IN_APP fallback), whatsapp-links.ts, email.ts
     money/                   # Integer paise math, INR formatting, proration & rounding
     date/                    # Timezone-aware (`Asia/Kolkata`) date/cycle boundary & inclusive day math
@@ -85,9 +91,10 @@ src/
     errors.ts                # Typed AppError hierarchy + Retry-After on 429
     utils.ts                 # cn(), status-label formatting, key redaction
 tests/
-  *.test.ts                  # 8 suites (43 tests): money/date, RBAC/tenancy, beds, finance, workflows, billing-storage, security-whatsapp, upi-gateway
-  e2e/smoke.spec.ts          # Playwright browser journeys (8 tests) against next start
+  *.test.ts                  # 8 suites (45 tests): money/date, RBAC/tenancy, beds, finance, workflows, billing-storage, security-whatsapp, upi-gateway
+  e2e/smoke.spec.ts          # Playwright browser journeys (9 tests) against next start
   helpers/test-db.ts         # In-memory PGlite + migrations + AuthContext factory
+public/                      # PWA service worker (sw.js), offline fallback (offline.html) & PNG launcher icons
 drizzle/                     # Generated SQL migrations (0000_... + 0001_vengeful_lady_vermin.sql)
 .github/workflows/ci.yml     # CI pipeline: typecheck, lint, vitest, next build, migrate, seed, playwright
 ```
@@ -123,8 +130,8 @@ Drizzle schema spans **49 tables** across four modules:
 - **Exports (`src/lib/services/exports.ts`):** RFC-4180 CSV & Excel generation with `escapeCsvCell` formula-injection protection + PDF generation via `pdf-lib`.
 
 ## 7. API Surface
-All **66** endpoints are documented in [API-REFERENCE.md](./API-REFERENCE.md). All operational list endpoints support `?page=&limit=` (`pagination` metadata) via `src/lib/pagination.ts`:
-- **Auth & health:** `auth/login`, `auth/logout`, `auth/me`, `auth/register`, `auth/verify-email`, `auth/resend-verification`, `auth/forgot-password`, `auth/reset-password`, `health`.
+All **67** endpoints are documented in [API-REFERENCE.md](./API-REFERENCE.md). All operational list endpoints support `?page=&limit=` (`pagination` metadata) via `src/lib/pagination.ts`:
+- **Auth, health & downloads:** `auth/login`, `auth/logout`, `auth/me`, `auth/register`, `auth/verify-email`, `auth/resend-verification`, `auth/forgot-password`, `auth/reset-password`, `downloads/android`, `health`.
 - **Inventory & residents:** `properties`, `properties/[id]`, `rooms`, `beds/reserve`, `beds/[id]/status`, `holds/[id]/cancel`, `stays/checkin`, `stays/[id]/transfer`, `residents`, `residents/[id]/onboarding-link`, `residents/[id]/verify`, `residents/[id]/ledger`, `residents/[id]/documents`, `documents/[id]/review`, `files/[id]`.
 - **Onboarding & migration:** `onboarding/[token]`, `migration/dry-run`, `migration/commit`, `migration/template`.
 - **Finance:** `invoices`, `invoices/[id]/adjust`, `invoices/[id]/pdf`, `payments`, `payments/[id]/verify`, `payments/[id]/reverse`, `payments/[id]/receipt`, `payments/sandbox-confirm`, `expenses`, `approvals`, `reports/finance`.

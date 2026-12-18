@@ -37,3 +37,9 @@ next-env.d.ts
 
 # Temporary scaffold
 /hostel-app-tmp
+
+# Android TWA keystore & temporary build artifacts
+*.keystore
+*.jks
+/android-twa/
+twa-manifest.json

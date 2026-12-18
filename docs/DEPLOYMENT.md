@@ -2,7 +2,7 @@
 
 This guide takes you from a local checkout to a working production deployment at a public Vercel URL.
 
-Related guides: [Product Guide](./PRODUCT-GUIDE.md) · [Architecture](./ARCHITECTURE.md) · [WhatsApp Messaging Setup](./WHATSAPP-MESSAGING.md) · [Security & Compliance](./SECURITY-AND-COMPLIANCE.md) · [API Reference](./API-REFERENCE.md) · [AI Process Log](./AI-DEVELOPMENT-PROCESS.md)
+Related guides: [Product Guide](./PRODUCT-GUIDE.md) · [Architecture](./ARCHITECTURE.md) · [WhatsApp Messaging Setup](./WHATSAPP-MESSAGING.md) · [Android & PWA Packaging](./ANDROID-PWA-GUIDE.md) · [Security & Compliance](./SECURITY-AND-COMPLIANCE.md) · [API Reference](./API-REFERENCE.md) · [AI Process Log](./AI-DEVELOPMENT-PROCESS.md)
 
 The app is a Next.js 16 application that needs a hosted PostgreSQL database. Local development can use the embedded PGlite database, but **production on Vercel must use a hosted PostgreSQL service** such as [Neon](https://neon.tech) or [Supabase](https://supabase.com). Vercel's serverless filesystem is temporary, so PGlite is not suitable there.
 
@@ -217,6 +217,8 @@ npx vercel --prod
 | `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` / `RAZORPAY_WEBHOOK_SECRET` | Optional | Enables live Razorpay Orders & `X-Razorpay-Signature` webhooks |
 | `MERCHANT_UPI_VPA` / `MERCHANT_UPI_NAME` | Optional | Enables direct NPCI UPI QR intents (`upi_direct`) without a PSP gateway |
 | `ENABLE_DEMO_LOGIN` | Optional | Leave unset (`false`) in production so demo credentials and one-click launchers remain hidden |
+| `ANDROID_PACKAGE_NAME` / `ANDROID_SHA256_FINGERPRINTS` | Optional | Configures `/.well-known/assetlinks.json` for Google Play Store TWA (`Bubblewrap`) full-screen verification |
+| `ANDROID_APK_URL` | Optional | Configures `GET /api/downloads/android` redirect and `/app` direct APK download button (fallback: `public/downloads/hostelops-android.apk`) |
 
 Set these for **Production**. Also set them for **Preview** only if you want preview deployments to use the same database. Prefer a separate preview database if you use previews heavily.
 

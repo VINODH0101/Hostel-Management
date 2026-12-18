@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { SignJWT } from "jose";
@@ -11,6 +14,14 @@ import {
   users,
 } from "@/db/schema";
 import nextConfig from "../next.config";
+import manifest from "@/app/manifest";
+import { buildAndroidAssetLinks } from "@/lib/pwa/assetlinks";
+import {
+  ANDROID_APK_CONTENT_TYPE,
+  buildAndroidApkDownloadResponse,
+  getAndroidApkInfo,
+  isSafeApkTargetUrl,
+} from "@/lib/pwa/apk";
 import {
   buildSignedDocumentUrls,
   createDocumentAccessToken,
@@ -75,6 +86,7 @@ import {
   verifyResidentOnboarding,
 } from "@/lib/services/residents";
 import { readPrivateUpload, resolveStorageBackend, savePrivateUpload } from "@/lib/storage";
+import { detectFileTypeFromBytes } from "@/lib/storage/validation";
 import { createMigratedTestDb, makeTestCtx } from "./helpers/test-db";
 
 describe("Security, Email Verification, Object Storage & WhatsApp Fallback", () => {
@@ -1721,5 +1733,128 @@ describe("Security, Email Verification, Object Storage & WhatsApp Fallback", () 
           e.text.includes("https://app.hostelops.in/portal")
       )
     ).toBe(true);
+  });
+
+  it("exposes Android PWA manifest, valid PNG launcher icons, strict /sw.js headers, and Digital Asset Links", async () => {
+    const mf = manifest();
+    expect(mf.display).toBe("standalone");
+    expect(mf.start_url).toBe("/");
+    expect(mf.icons?.some((i) => i.sizes === "192x192" && i.purpose === "any")).toBe(true);
+    expect(mf.icons?.some((i) => i.sizes === "512x512" && i.purpose === "any")).toBe(true);
+    expect(mf.icons?.some((i) => i.sizes === "512x512" && i.purpose === "maskable")).toBe(true);
+
+    for (const iconFile of [
+      "icon-192.png",
+      "icon-512.png",
+      "icon-maskable-512.png",
+      "apple-touch-icon.png",
+    ]) {
+      const buf = fs.readFileSync(path.join(process.cwd(), "public", "icons", iconFile));
+      expect(detectFileTypeFromBytes(buf)?.mimeType).toBe("image/png");
+    }
+
+    expect(buildAndroidAssetLinks({ packageName: "", fingerprintsRaw: "" })).toEqual([]);
+    expect(
+      buildAndroidAssetLinks({
+        packageName: "in.hostelops.app",
+        fingerprintsRaw: "not-a-valid-sha256",
+      })
+    ).toEqual([]);
+
+    const validFp =
+      "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
+    const assetLinks = buildAndroidAssetLinks({
+      packageName: "in.hostelops.app",
+      fingerprintsRaw: `${validFp}, bad-entry`,
+    });
+    expect(assetLinks).toEqual([
+      {
+        relation: ["delegate_permission/common.handle_all_urls"],
+        target: {
+          namespace: "android_app",
+          package_name: "in.hostelops.app",
+          sha256_cert_fingerprints: [validFp.toUpperCase()],
+        },
+      },
+    ]);
+
+    const headerSets = await nextConfig.headers?.();
+    const globalRule = headerSets?.find((h) => h.source === "/:path*");
+    const swRule = headerSets?.find((h) => h.source === "/sw.js");
+    const globalCsp =
+      globalRule?.headers.find((h) => h.key === "Content-Security-Policy")?.value ?? "";
+    expect(globalCsp).toContain("worker-src 'self'");
+    expect(swRule?.headers.find((h) => h.key === "Cache-Control")?.value).toBe(
+      "no-cache, no-store, must-revalidate"
+    );
+    expect(swRule?.headers.find((h) => h.key === "Content-Security-Policy")?.value).toBe(
+      "default-src 'self'; script-src 'self'"
+    );
+  });
+
+  it("resolves and serves Android APK downloads safely via external URL, local public/downloads binary, or 404 when unpublished", async () => {
+    expect(isSafeApkTargetUrl("https://github.com/org/repo/releases/download/v1/HostelOps-Android.apk")).toBe(true);
+    expect(isSafeApkTargetUrl("/downloads/hostelops-android.apk")).toBe(true);
+    expect(isSafeApkTargetUrl("http://insecure.example/app.apk")).toBe(false);
+    expect(isSafeApkTargetUrl("//evil.example/app.apk")).toBe(false);
+    expect(isSafeApkTargetUrl("javascript:alert(1)")).toBe(false);
+
+    const tmpPublicDir = fs.mkdtempSync(path.join(os.tmpdir(), "hostelops-apk-"));
+    try {
+      const missingInfo = getAndroidApkInfo({ envUrl: "", publicDir: tmpPublicDir });
+      expect(missingInfo.available).toBe(false);
+      expect(missingInfo.source).toBe("none");
+
+      const missingRes = await buildAndroidApkDownloadResponse(
+        "https://app.hostelops.in/api/downloads/android",
+        missingInfo
+      );
+      expect(missingRes.status).toBe(404);
+      expect(missingRes.headers.get("cache-control")).toBe("no-store");
+      const missingBody = (await missingRes.json()) as {
+        error?: { code?: string };
+      };
+      expect(missingBody.error?.code).toBe("APK_NOT_PUBLISHED");
+
+      const externalInfo = getAndroidApkInfo({
+        envUrl: "https://github.com/org/repo/releases/latest/download/HostelOps-Android.apk",
+        publicDir: tmpPublicDir,
+      });
+      expect(externalInfo.available).toBe(true);
+      expect(externalInfo.source).toBe("external_url");
+      const redirectRes = await buildAndroidApkDownloadResponse(
+        "https://app.hostelops.in/api/downloads/android",
+        externalInfo
+      );
+      expect(redirectRes.status).toBe(302);
+      expect(redirectRes.headers.get("location")).toBe(
+        "https://github.com/org/repo/releases/latest/download/HostelOps-Android.apk"
+      );
+
+      const downloadsDir = path.join(tmpPublicDir, "downloads");
+      fs.mkdirSync(downloadsDir, { recursive: true });
+      const fakeApkBytes = Buffer.from("PK\x03\x04hostelops-android-binary");
+      fs.writeFileSync(path.join(downloadsDir, "hostelops-android.apk"), fakeApkBytes);
+
+      const localInfo = getAndroidApkInfo({ envUrl: "", publicDir: tmpPublicDir });
+      expect(localInfo.available).toBe(true);
+      expect(localInfo.source).toBe("local_file");
+      expect(localInfo.sizeBytes).toBe(fakeApkBytes.byteLength);
+
+      const downloadRes = await buildAndroidApkDownloadResponse(
+        "https://app.hostelops.in/api/downloads/android",
+        localInfo
+      );
+      expect(downloadRes.status).toBe(200);
+      expect(downloadRes.headers.get("content-type")).toBe(ANDROID_APK_CONTENT_TYPE);
+      expect(downloadRes.headers.get("content-disposition")).toBe(
+        'attachment; filename="HostelOps-Android.apk"'
+      );
+      expect(downloadRes.headers.get("x-content-type-options")).toBe("nosniff");
+      const servedBytes = Buffer.from(await downloadRes.arrayBuffer());
+      expect(servedBytes.equals(fakeApkBytes)).toBe(true);
+    } finally {
+      fs.rmSync(tmpPublicDir, { recursive: true, force: true });
+    }
   });
 });

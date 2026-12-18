@@ -1,6 +1,6 @@
 # HostelOps REST API Reference
 
-HostelOps exposes **66** Next.js App Router Route Handlers under `/api/*`. All endpoints validate inputs with Zod, enforce tenant and role-based permissions server-side, and return typed JSON errors.
+HostelOps exposes **67** Next.js App Router Route Handlers under `/api/*` (plus `/.well-known/assetlinks.json` for Android TWA verification). All endpoints validate inputs with Zod, enforce tenant and role-based permissions server-side, and return typed JSON errors.
 
 ---
 
@@ -11,6 +11,7 @@ HostelOps exposes **66** Next.js App Router Route Handlers under `/api/*`. All e
 - **Role / Property Switching:** Users with multiple `role_assignments` switch active role context via `POST /api/auth/me` (`{ assignmentId }`).
 - **Public Routes (No Session Cookie Required):**
   - `GET /api/health`
+  - `GET /api/downloads/android` (redirects to `ANDROID_APK_URL` or streams `public/downloads/hostelops-android.apk`; `404 APK_NOT_PUBLISHED` otherwise)
   - `POST /api/auth/login`, `POST /api/auth/register`, `GET|POST /api/auth/verify-email`, `POST /api/auth/resend-verification`, `POST /api/auth/forgot-password`, `GET|POST /api/auth/reset-password`
   - `GET|POST /api/onboarding/[token]` (scoped to a single resident onboarding token)
   - `GET|POST /api/staff/accept` (scoped to a single staff invitation token)
@@ -44,12 +45,13 @@ Rate-limited (`429 RATE_LIMITED`) and locked (`429 ACCOUNT_LOCKED`) responses in
 
 ---
 
-## 2. Endpoint Directory (66 Routes)
+## 2. Endpoint Directory (67 Routes)
 
-### 2.1 Health & Authentication (`/api/health`, `/api/auth/*`)
+### 2.1 Health, Downloads & Authentication (`/api/health`, `/api/downloads/*`, `/api/auth/*`)
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/api/health` | Public | Runs `SELECT 1` DB readiness check (`200 ok` / `503 error`) |
+| `GET` | `/api/downloads/android` | Public | Redirects (`302`) to `ANDROID_APK_URL` or downloads (`200`) `public/downloads/hostelops-android.apk`; returns `404 APK_NOT_PUBLISHED` when unpublished |
 | `POST` | `/api/auth/register` | Public (Rate-limited) | Creates organization, subscription, first property, owner account & sends email verification |
 | `GET`, `POST` | `/api/auth/verify-email` | Public (Rate-limited) | Verifies single-use 24h email token (`?token=` or JSON `{ token }`) |
 | `POST` | `/api/auth/resend-verification` | Public (Rate-limited) | Reissues email verification token for unverified accounts (uses deployment-aware `resolveAppBaseUrl` for link origin) |
