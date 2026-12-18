@@ -231,12 +231,14 @@ describe("Production Readiness: Billing, Money Safety, Storage Validation & Expo
       emergencyContactName: "G1",
       emergencyContactPhone: "9811100011",
     });
-    await checkInResident(db, ownerCtx, {
+    const stay1 = await checkInResident(db, ownerCtx, {
       bedId: stdBeds[0]!.id,
       residentId: res1.id,
       keysIssued: true,
       rulesAccepted: true,
-      backdateAuthorizationReason: "Test setup for deposit sync checkout",
+      checkInDate: new Date("2026-12-01T00:00:00Z"),
+      billingStartDate: new Date("2026-12-01T00:00:00Z"),
+      backdateAuthorizationReason: "Backdated check-in for full-cycle test setup",
     });
 
     const { resident: res2 } = await createOrResumeResidentOnboarding(db, ownerCtx, {
@@ -251,7 +253,9 @@ describe("Production Readiness: Billing, Money Safety, Storage Validation & Expo
       residentId: res2.id,
       keysIssued: true,
       rulesAccepted: true,
-      backdateAuthorizationReason: "Test setup for deposit sync checkout",
+      checkInDate: new Date("2026-12-01T00:00:00Z"),
+      billingStartDate: new Date("2026-12-01T00:00:00Z"),
+      backdateAuthorizationReason: "Backdated check-in for full-cycle test setup",
     });
 
     await generateBillingCycleForProperty(db, ownerCtx, {
@@ -322,6 +326,25 @@ describe("Production Readiness: Billing, Money Safety, Storage Validation & Expo
         direction: "CREDIT",
         amountPaise: 200_000,
         reason: "Double redeem",
+        approvalRequestId: approvalId,
+      })
+    ).rejects.toThrow(ForbiddenError);
+
+    // Even if remaining balance later drops below ₹2,000, replaying a consumed approval still throws ForbiddenError
+    await recordConfirmedPayment(db, ownerCtx, {
+      residentId: res1.id,
+      stayId: stay1.id,
+      amountPaise: 450_000,
+      method: "CASH",
+      category: "RENT_DUES",
+      idempotencyKey: "pay-after-credit-1",
+    });
+    await expect(
+      createLedgerAdjustment(db, ownerCtx, {
+        invoiceId: inv1!.id,
+        direction: "CREDIT",
+        amountPaise: 200_000,
+        reason: "Replay after balance drop",
         approvalRequestId: approvalId,
       })
     ).rejects.toThrow(ForbiddenError);

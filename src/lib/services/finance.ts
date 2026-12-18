@@ -544,17 +544,6 @@ export async function createLedgerAdjustment(
     propertyId: invoice.propertyId,
   });
 
-  if (input.direction === "CREDIT") {
-    const remainingDue = Math.max(0, invoice.totalPaise - invoice.paidPaise);
-    if (input.amountPaise > remainingDue) {
-      throw new AppError(
-        `Credit adjustment (${formatINR(input.amountPaise)}) cannot exceed invoice balance due (${formatINR(remainingDue)})`,
-        422,
-        "AMOUNT_EXCEEDS_DUES"
-      );
-    }
-  }
-
   const [property] = await dbClient
     .select()
     .from(properties)
@@ -564,6 +553,15 @@ export async function createLedgerAdjustment(
   const threshold = property?.makerCheckerThresholdPaise ?? 100_000;
   if (input.direction === "CREDIT" && input.amountPaise > threshold) {
     if (!input.approvalRequestId) {
+      const remainingDue = Math.max(0, invoice.totalPaise - invoice.paidPaise);
+      if (input.amountPaise > remainingDue) {
+        throw new AppError(
+          `Credit adjustment (${formatINR(input.amountPaise)}) cannot exceed invoice balance due (${formatINR(remainingDue)})`,
+          422,
+          "AMOUNT_EXCEEDS_DUES"
+        );
+      }
+
       const [existingPending] = await dbClient
         .select()
         .from(approvalRequests)
@@ -628,30 +626,54 @@ export async function createLedgerAdjustment(
       }
     }
 
+    const [freshInvoice] = await tx
+      .select()
+      .from(invoices)
+      .where(eq(invoices.id, invoice.id))
+      .limit(1);
+    if (!freshInvoice || freshInvoice.status === "VOID") {
+      throw new ConflictError("Cannot post adjustments against a VOID invoice");
+    }
+
+    if (input.direction === "CREDIT") {
+      const remainingDue = Math.max(
+        0,
+        freshInvoice.totalPaise - freshInvoice.paidPaise
+      );
+      if (input.amountPaise > remainingDue) {
+        throw new AppError(
+          `Credit adjustment (${formatINR(input.amountPaise)}) cannot exceed invoice balance due (${formatINR(remainingDue)})`,
+          422,
+          "AMOUNT_EXCEEDS_DUES"
+        );
+      }
+    }
+
     await tx.insert(ledgerEntries).values({
-      organizationId: invoice.organizationId,
-      propertyId: invoice.propertyId,
-      residentId: invoice.residentId,
-      stayId: invoice.stayId,
+      organizationId: freshInvoice.organizationId,
+      propertyId: freshInvoice.propertyId,
+      residentId: freshInvoice.residentId,
+      stayId: freshInvoice.stayId,
       accountType: "RECEIVABLE",
       direction: input.direction,
       amountPaise: input.amountPaise,
       referenceType: "ADJUSTMENT",
-      referenceId: invoice.id,
-      description: `${input.direction === "CREDIT" ? "Credit note" : "Debit adjustment"} on ${invoice.invoiceNumber}: ${input.reason}`,
+      referenceId: freshInvoice.id,
+      description: `${input.direction === "CREDIT" ? "Credit note" : "Debit adjustment"} on ${freshInvoice.invoiceNumber}: ${input.reason}`,
       createdByUserId: ctx.userId,
     });
 
     if (input.direction === "CREDIT") {
       const nextPaid = Math.min(
-        invoice.totalPaise,
-        invoice.paidPaise + input.amountPaise
+        freshInvoice.totalPaise,
+        freshInvoice.paidPaise + input.amountPaise
       );
-      const nextStatus = nextPaid >= invoice.totalPaise ? "PAID" : "PARTIAL";
+      const nextStatus =
+        nextPaid >= freshInvoice.totalPaise ? "PAID" : "PARTIAL";
       await tx
         .update(invoices)
         .set({ paidPaise: nextPaid, status: nextStatus })
-        .where(eq(invoices.id, invoice.id));
+        .where(eq(invoices.id, freshInvoice.id));
     }
 
     await writeAuditLog(tx, {
