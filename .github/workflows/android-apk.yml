@@ -182,6 +182,18 @@ jobs:
           npm install -g @bubblewrap/cli
           BUBBLEWRAP="$(command -v bubblewrap)"
 
+          # Bubblewrap's AndroidSdkTools.validatePath requires $SDK_ROOT/bin or $SDK_ROOT/tools
+          # Modern Android SDKs place binaries under $SDK_ROOT/cmdline-tools/<ver>/bin
+          if [ ! -e "$SDK_ROOT/tools" ] && [ ! -e "$SDK_ROOT/bin" ]; then
+            SDK_MANAGER="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+            if [ -n "$SDK_MANAGER" ]; then
+              BIN_DIR="$(dirname "$SDK_MANAGER")"
+              ln -s "$BIN_DIR" "$SDK_ROOT/bin" 2>/dev/null || sudo ln -s "$BIN_DIR" "$SDK_ROOT/bin"
+            else
+              mkdir -p "$SDK_ROOT/bin" 2>/dev/null || sudo mkdir -p "$SDK_ROOT/bin"
+            fi
+          fi
+
           # Write Bubblewrap CLI config explicitly so it uses the runner's JDK 17 & pre-licensed Android SDK
           mkdir -p "$HOME/.bubblewrap"
           node -e '
