@@ -179,8 +179,8 @@ jobs:
           BUBBLEWRAP_KEY_PASSWORD: ${{ env.KEY_PASS }}
         run: |
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          npm install --no-save @bubblewrap/cli
-          BUBBLEWRAP="./node_modules/.bin/bubblewrap"
+          npm install -g @bubblewrap/cli
+          BUBBLEWRAP="$(command -v bubblewrap)"
 
           # Write Bubblewrap CLI config explicitly so it uses the runner's JDK 17 & pre-licensed Android SDK
           mkdir -p "$HOME/.bubblewrap"
